@@ -129,10 +129,13 @@ class SalesInvoiceModel {
         getOrderInvoiceRemaining,
       } = require('../services/salesQuantityService');
 
-      const remainingInfo = await getOrderInvoiceRemaining(order, { tx });
+      const remainingInfo = await getOrderInvoiceRemaining(order, {
+        tx,
+        allowUndelivered: true,
+      });
       if (!remainingInfo.hasRemaining) {
         throw new Error(
-          'No remaining quantities to invoice for this order. Already fully invoiced or nothing delivered yet.'
+          'No remaining quantities to invoice for this order. Already fully invoiced.'
         );
       }
 
@@ -186,9 +189,7 @@ class SalesInvoiceModel {
       }).filter(Boolean);
 
       if (invoiceItems.length === 0) {
-        throw new Error(
-          'No remaining quantities to invoice. Confirm a delivery first, or use multi-source invoice for partial billing.'
-        );
+        throw new Error('No remaining quantities to invoice for this order.');
       }
 
       const grandTotal = subtotal - totalDiscount + totalTax;
@@ -421,7 +422,8 @@ class SalesInvoiceModel {
 
   // ============================================================
   // CREATE SALES INVOICE FROM MULTIPLE ORDERS AND/OR DELIVERIES
-  // (With Auto-Delivery Creation & Confirmation for Orders)
+  // Delivery notes are NOT auto-created — users create them from
+  // the sales order or Sales Deliveries screens.
   // ============================================================
   static async createMultiSource(data) {
     const {
@@ -456,10 +458,6 @@ class SalesInvoiceModel {
             include: {
               items: { include: { product: true } },
               customer: true,
-              deliveries: {
-                where: { isActive: true, isDeleted: false },
-                include: { items: true },
-              },
             },
           })
         : [];
@@ -509,18 +507,19 @@ class SalesInvoiceModel {
         companyId || firstSource.companyId
       );
 
-      // ── 2b. Validate partial quantities against remaining to invoice ──
+      // ── 2b. Validate quantities against remaining to invoice ──
+      // Order lines: ordered − already invoiced (delivery is optional / separate).
+      // Delivery lines: remaining on that DN, also capped by order invoiced qty.
       const {
         getOrderInvoiceRemaining,
         getDeliveryInvoiceRemaining,
       } = require('../services/salesQuantityService');
 
-      // Precompute remaining — delivered-based when deliveries exist (blocks double-bill)
       const orderRemainingCache = {};
       for (const order of salesOrders) {
         orderRemainingCache[order.id] = await getOrderInvoiceRemaining(order, {
           tx,
-          allowUndelivered: false,
+          allowUndelivered: true,
         });
       }
       for (const dlv of salesDeliveries) {
@@ -533,7 +532,7 @@ class SalesInvoiceModel {
           if (order) {
             orderRemainingCache[oid] = await getOrderInvoiceRemaining(order, {
               tx,
-              allowUndelivered: false,
+              allowUndelivered: true,
             });
           }
         }
@@ -586,21 +585,12 @@ class SalesInvoiceModel {
             include: { items: true },
           });
           if (!order) throw new Error(`Order ${orderId} not found`);
-          rem = await getOrderInvoiceRemaining(order, { tx, allowUndelivered: false });
+          rem = await getOrderInvoiceRemaining(order, { tx, allowUndelivered: true });
           orderRemainingCache[orderId] = rem;
         }
 
         const orderLine = rem.items.find((i) => i.productId === item.productId);
         let effectiveMax = orderLine ? orderLine.remainingQuantity : 0;
-
-        // Direct SO→Invoice (no confirmed deliveries yet): allow ordered − invoiced + auto-delivery
-        if (!rem.hasConfirmedDeliveries && !item.deliveryId) {
-          const order = salesOrders.find((o) => o.id === orderId);
-          const orderItem = order?.items?.find((oi) => oi.productId === item.productId);
-          const ordered = orderItem ? Number(orderItem.quantity) || 0 : qty;
-          const invoicedMap = rem.invoicedMap || {};
-          effectiveMax = Math.max(0, ordered - (invoicedMap[item.productId] || 0));
-        }
 
         if (item.deliveryId) {
           effectiveMax = Math.min(effectiveMax, deliveryCap);
@@ -617,72 +607,7 @@ class SalesInvoiceModel {
         item._resolvedOrderId = orderId;
       }
 
-      // ── 3. Auto-Create and Confirm Deliveries for Orders ──
-      const createdDeliveryIds = [];
-      const createdDeliveryNumbers = [];
-
-      for (const order of salesOrders) {
-        // Find items in this invoice payload belonging to this order (skip delivery-sourced lines)
-        const orderItemsForInvoice = items.filter(
-          (i) =>
-            !i.deliveryId &&
-            (i._resolvedOrderId === order.id ||
-              i.orderId === order.id ||
-              (!i.orderId && salesOrders.length === 1))
-        );
-
-        if (orderItemsForInvoice.length === 0) continue;
-
-        // Check confirmed delivery quantities for this order
-        const existingDeliveries = order.deliveries || [];
-        const confirmedDeliveredQty = {};
-        for (const d of existingDeliveries) {
-          if (d.confirmedAt || d.deliveryStatus === 'Delivered') {
-            for (const di of d.items || []) {
-              confirmedDeliveredQty[di.productId] = (confirmedDeliveredQty[di.productId] || 0) + di.deliveredQuantity;
-            }
-          }
-        }
-
-        // Calculate items that need delivery creation
-        const deliveryItemsToCreate = [];
-        for (const invItem of orderItemsForInvoice) {
-          const alreadyDelivered = confirmedDeliveredQty[invItem.productId] || 0;
-          const orderItem = order.items.find((oi) => oi.productId === invItem.productId);
-          const orderedQty = orderItem ? orderItem.quantity : invItem.quantity;
-          const unDeliveredQty = Math.max(0, orderedQty - alreadyDelivered);
-
-          const qtyToDeliver = Math.min(invItem.quantity, unDeliveredQty);
-          if (qtyToDeliver > 0) {
-            deliveryItemsToCreate.push({
-              orderId: order.id,
-              productId: invItem.productId,
-              deliveredQuantity: qtyToDeliver,
-              notes: invItem.notes || null,
-            });
-          }
-        }
-
-        if (deliveryItemsToCreate.length > 0) {
-          const DeliveryModel = require('./Delivery');
-          const autoDelivery = await DeliveryModel.createMultiOrder({
-            salesOrderIds: [order.id],
-            deliveryDate: new Date().toISOString(),
-            deliveryPerson: 'Auto-Delivery (Invoice Created)',
-            notes: `Auto-created delivery during Sales Invoice creation for Order #${order.orderNumber}`,
-            locationId: locationId || order.locationId,
-            companyId: companyId || order.companyId,
-            createdBy: userId,
-            items: deliveryItemsToCreate,
-          });
-
-          const confirmedDelivery = await DeliveryModel.confirmDelivery(autoDelivery.id, userId);
-          createdDeliveryIds.push(confirmedDelivery.id);
-          createdDeliveryNumbers.push(confirmedDelivery.deliveryNumber);
-        }
-      }
-
-      // ── 4. Build Sales Invoice Items & Calculations ───────
+      // ── 3. Build Sales Invoice Items & Calculations ───────
       const invoiceNumber = await nextSalesInvoiceNumber(companyId, tx);
       const invoiceDate = new Date();
       const dueDateObj = dueDate
@@ -738,20 +663,17 @@ class SalesInvoiceModel {
         ...salesDeliveries.map((d) => d.salesOrderNumber).filter(Boolean),
       ].filter((v, i, a) => a.indexOf(v) === i).join(', ');
 
-      const allDeliveryNumbers = [
-        ...salesDeliveries.map((d) => d.deliveryNumber),
-        ...createdDeliveryNumbers,
-      ].filter((v, i, a) => a.indexOf(v) === i).join(', ');
+      const allDeliveryNumbers = salesDeliveries
+        .map((d) => d.deliveryNumber)
+        .filter((v, i, a) => v && a.indexOf(v) === i)
+        .join(', ');
 
       const allLinkedOrderIds = [
         ...salesOrders.map((o) => o.id),
         ...salesDeliveries.map((d) => d.salesOrderId).filter(Boolean),
         ...items.map((i) => i._resolvedOrderId || i.orderId).filter(Boolean),
       ].filter((v, i, a) => a.indexOf(v) === i);
-      const allLinkedDeliveryIds = [
-        ...salesDeliveries.map((d) => d.id),
-        ...createdDeliveryIds,
-      ];
+      const allLinkedDeliveryIds = salesDeliveries.map((d) => d.id);
 
       let metadata = '';
       if (allLinkedOrderIds.length > 0) {
@@ -763,7 +685,7 @@ class SalesInvoiceModel {
       const finalInvoiceNotes = notes ? `${metadata}${notes}` : metadata || null;
 
       const primaryOrderId = salesOrders[0]?.id || salesDeliveries[0]?.salesOrderId || null;
-      const primaryDeliveryId = salesDeliveries[0]?.id || createdDeliveryIds[0] || null;
+      const primaryDeliveryId = salesDeliveries[0]?.id || null;
 
       let installmentPlan = null;
       if (isInstallmentSale) {
@@ -849,7 +771,7 @@ class SalesInvoiceModel {
       }
 
       return invoice;
-    });
+    }, { timeout: 120_000, maxWait: 20_000 });
   }
 
   // ============================================================

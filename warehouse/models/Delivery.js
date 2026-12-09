@@ -351,7 +351,7 @@ class DeliveryModel {
   // ============================================================
   // CREATE DELIVERY AGAINST MULTIPLE SALES ORDERS (same customer)
   // ============================================================
-  static async createMultiOrder(data) {
+  static async createMultiOrder(data, existingTx) {
     // data.salesOrderIds: string[]  (at least 1)
     // data.items: Array<{ productId, orderId, deliveredQuantity, notes? }>
     const salesOrderIds = data.salesOrderIds;
@@ -359,7 +359,7 @@ class DeliveryModel {
       throw new Error('At least one sales order ID is required');
     }
 
-    return await prisma.$transaction(async (tx) => {
+    const run = async (tx) => {
       // ── 1. Load all orders ────────────────────────────────
       const salesOrders = await tx.order.findMany({
         where: { id: { in: salesOrderIds } },
@@ -526,14 +526,17 @@ class DeliveryModel {
       });
 
       return delivery;
-    });
+    };
+
+    if (existingTx) return run(existingTx);
+    return prisma.$transaction(run);
   }
 
   // ============================================================
   // CONFIRM DELIVERY (Reduce Stock)
   // ============================================================
-  static async confirmDelivery(id, userId) {
-    return await prisma.$transaction(async (tx) => {
+  static async confirmDelivery(id, userId, existingTx) {
+    const run = async (tx) => {
       const delivery = await tx.delivery.findUnique({
         where: { id },
         include: {
@@ -714,7 +717,10 @@ class DeliveryModel {
       }
 
       return updatedDelivery;
-    });
+    };
+
+    if (existingTx) return run(existingTx);
+    return prisma.$transaction(run);
   }
 
   static async findById(id) {
@@ -817,7 +823,7 @@ class DeliveryModel {
   // GET ALL DELIVERIES WITH FILTERS
   // ============================================================
   static async findAll(filter = {}, options = {}) {
-    const { skip, take, orderBy = { deliveryDate: 'desc' } } = options;
+    const { skip, take, orderBy = { createdAt: 'desc' } } = options;
 
     return await prisma.delivery.findMany({
       where: {
@@ -838,7 +844,8 @@ class DeliveryModel {
         },
         salesOrder: {
           include: {
-            customer: true
+            customer: true,
+            items: true,
           }
         },
         customer: true,
@@ -851,7 +858,8 @@ class DeliveryModel {
         salesInvoices: {
           where: {
             isActive: true,
-            isDeleted: false
+            isDeleted: false,
+            invoiceStatus: { notIn: ['Cancelled'] },
           },
           select: {
             id: true,

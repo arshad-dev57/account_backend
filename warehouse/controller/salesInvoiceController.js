@@ -1109,7 +1109,8 @@ const getAvailableOrdersForInvoicing = async (req, res) => {
 
     const availableOrders = [];
     for (const order of orders) {
-      const rem = await getOrderInvoiceRemaining(order, { allowUndelivered: false });
+      // Invoice from SO does not require a delivery — remaining = ordered − invoiced.
+      const rem = await getOrderInvoiceRemaining(order, { allowUndelivered: true });
       if (!rem.hasRemaining) continue;
 
       const items = rem.items;

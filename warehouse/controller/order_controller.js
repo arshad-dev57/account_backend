@@ -636,12 +636,24 @@ const getSalesOrders = async (req, res) => {
       orderBy
     });
 
+    const {
+      getOrderInvoiceRemaining,
+    } = require('../services/salesQuantityService');
+    const data = [];
+    for (const order of syncedOrders) {
+      const rem = await getOrderInvoiceRemaining(order, { allowUndelivered: true });
+      data.push({
+        ...order,
+        hasInvoiceRemaining: rem.hasRemaining,
+      });
+    }
+
     const kpi = await Order.getStatusCounts(userId, 'Sales Order');
 
     res.status(200).json({
       success: true,
-      count: syncedOrders.length,
-      data: syncedOrders,
+      count: data.length,
+      data,
       kpi,
       pagination: {
         page: pageNum,

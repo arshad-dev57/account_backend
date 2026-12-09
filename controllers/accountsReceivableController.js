@@ -1180,20 +1180,7 @@ const recordPayment = async (req, res) => {
       },
       include: {
         customer: true,
-        invoicePayments: {
-          where: {
-            payment: {
-              isActive: true,
-              isDeleted: false,
-              status: 'Completed'
-            }
-          },
-          select: { amountPaid: true }
-        },
-        creditNotes: {
-          where: { status: { notIn: ['Cancelled', 'Voided'] } },
-          select: { totalAmount: true, status: true }
-        }
+        ...salesOpenInclude,
       }
     });
 

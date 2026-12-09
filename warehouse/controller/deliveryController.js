@@ -377,7 +377,7 @@ const getDeliveries = async (req, res) => {
       customerId,
       fromDate,
       toDate,
-      sortBy = 'deliveryDate',
+      sortBy = 'createdAt',
       sortOrder = 'desc',
       locationId,
     } = req.query;
@@ -421,36 +421,78 @@ const getDeliveries = async (req, res) => {
     const pageNum = parseInt(page);
     const limitNum = parseInt(limit);
     const skip = (pageNum - 1) * limitNum;
-    const orderBy = { [sortBy]: sortOrder === 'asc' ? 'asc' : 'desc' };
+    const dir = sortOrder === 'asc' ? 'asc' : 'desc';
+    const allowedSort = new Set(['createdAt', 'deliveryDate', 'deliveryNumber', 'customerName', 'deliveryStatus']);
+    const sortField = allowedSort.has(String(sortBy)) ? String(sortBy) : 'createdAt';
+    // Newest deliveries first; keep createdAt as tie-breaker when sorting by other fields
+    const orderBy =
+      sortField === 'createdAt'
+        ? { createdAt: dir }
+        : [{ [sortField]: dir }, { createdAt: 'desc' }];
 
     const [deliveries, total] = await Promise.all([
       Delivery.findAll(filter, { skip, take: limitNum, orderBy }),
       Delivery.count(filter)
     ]);
 
-    // Add payment status to each delivery
-    const deliveriesWithPayment = deliveries.map(delivery => {
-      const salesInvoices = delivery.salesInvoices || [];
-      const totalInvoiceAmount = salesInvoices.reduce((sum, inv) => sum + (inv.grandTotal || 0), 0);
-      const totalPaid = salesInvoices.reduce((sum, inv) => sum + (inv.paidAmount || 0), 0);
-      const totalOutstanding = salesInvoices.reduce((sum, inv) => sum + (inv.outstanding || 0), 0);
+    const {
+      findInvoicesForOrder,
+      getDeliveryInvoiceRemaining,
+    } = require('../services/salesQuantityService');
+
+    // Payment may be on SO→invoice (not delivery-linked). Also hide Create Invoice
+    // when order/delivery qty is already fully invoiced.
+    const deliveriesWithPayment = [];
+    for (const delivery of deliveries) {
+      const orderInvoices = delivery.salesOrderId
+        ? await findInvoicesForOrder(delivery.salesOrderId)
+        : [];
+      const byDelivery = delivery.salesInvoices || [];
+      const seen = new Set();
+      const invoices = [];
+      for (const inv of [...byDelivery, ...orderInvoices]) {
+        if (!inv?.id || seen.has(inv.id)) continue;
+        seen.add(inv.id);
+        invoices.push(inv);
+      }
+
+      const totalInvoiceAmount = invoices.reduce(
+        (sum, inv) => sum + (Number(inv.grandTotal) || 0),
+        0
+      );
+      const totalPaid = invoices.reduce(
+        (sum, inv) => sum + (Number(inv.paidAmount) || 0),
+        0
+      );
+      const totalOutstanding = invoices.reduce((sum, inv) => {
+        if (inv.outstanding != null && inv.outstanding !== undefined) {
+          return sum + Math.max(0, Number(inv.outstanding) || 0);
+        }
+        return sum + Math.max(
+          0,
+          (Number(inv.grandTotal) || 0) - (Number(inv.paidAmount) || 0)
+        );
+      }, 0);
 
       let paymentStatus = 'Unpaid';
       if (totalInvoiceAmount > 0) {
-        if (totalPaid >= totalInvoiceAmount) {
+        if (totalOutstanding <= 0.01 || totalPaid >= totalInvoiceAmount - 0.01) {
           paymentStatus = 'Paid';
         } else if (totalPaid > 0) {
           paymentStatus = 'Partially Paid';
         }
       }
 
-      return {
+      const rem = await getDeliveryInvoiceRemaining(delivery);
+
+      deliveriesWithPayment.push({
         ...delivery,
         paymentStatus,
         paidAmount: totalPaid,
-        outstandingAmount: totalOutstanding
-      };
-    });
+        outstandingAmount: totalOutstanding,
+        hasInvoiceRemaining: rem.hasRemaining,
+      });
+    }
 
     const kpi = await Delivery.getStatusCounts(companyId, locationId || null);
 

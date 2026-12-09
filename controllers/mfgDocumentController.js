@@ -106,8 +106,21 @@ async function documentMeta(req) {
     const key = optionsKey(target, linkQuery);
     if (!loads.has(key)) loads.set(key, { target, query: linkQuery || {} });
   };
+  const FIELD_TYPE_TARGETS = {
+    employee: 'employee',
+    multiEmployee: 'employee',
+    userLink: 'user',
+    account: 'account',
+    currencyCode: 'currency',
+    costCenter: 'costCenter',
+    department: 'department',
+    designation: 'designation',
+    office: 'office',
+    company: 'company'
+  };
   const collect = (field) => {
     if (field.t === 'link') add(field.o, field.linkQuery);
+    else if (FIELD_TYPE_TARGETS[field.t]) add(FIELD_TYPE_TARGETS[field.t], field.linkQuery);
     for (const row of field.rows || []) collect(row);
   };
   for (const field of def.fields || []) collect(field);

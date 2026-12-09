@@ -108,6 +108,7 @@ const LINK_TARGETS = {
   'job-card': { model: 'manufacturingWorkOrder', column: 'workOrderNumber' },
   operation: { model: 'manufacturingOperation', column: 'name' },
   'plant-floor': { model: 'manufacturingPlantFloor', column: 'name' },
+  company: { model: 'company', column: 'name' },
   employee: {
     model: 'hrEmployee',
     column: 'employeeName',
@@ -143,6 +144,7 @@ function labelOf(target, row) {
 }
 
 function scopeFor(target, companyId) {
+  if (target.resource === 'company') return { id: companyId };
   return { companyId };
 }
 
@@ -413,7 +415,18 @@ async function options(target, req, query = {}) {
   if (!link) return [];
   const client = prisma[link.model];
   if (!client) return [];
-  const where = { companyId };
+  if (target === 'company') {
+    const company = await client.findUnique({
+      where: { id: companyId },
+      select: { id: true, name: true }
+    });
+    const label = company?.name || req.user?.companyName || companyId;
+    if (query.search && !label.toLowerCase().includes(String(query.search).toLowerCase())) {
+      return [];
+    }
+    return [{ id: company?.id || companyId, label, disabled: false }];
+  }
+  const where = scopeFor(link, companyId);
   if (query.search) {
     where.OR = [
       { [link.column]: { contains: String(query.search), mode: 'insensitive' } },

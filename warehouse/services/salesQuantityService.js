@@ -313,8 +313,9 @@ function buildRemainingDeliveryLines(orderItems, reservedQtyMap) {
 
 /**
  * Remaining to invoice for an order line.
- * Billable = confirmed delivered if any confirmed delivery exists, else ordered qty
- * (direct SO→Invoice / auto-delivery path). Cap at ordered - already invoiced.
+ * Default (strict): if any confirmed delivery exists, bill only delivered − invoiced;
+ * otherwise ordered − invoiced.
+ * Prefer allowUndelivered=true for SO→invoice (delivery is a separate manual step).
  */
 function remainingToInvoiceQty(orderedQty, deliveredQty, invoicedQty, hasConfirmedDeliveries) {
   const ordered = Number(orderedQty) || 0;
@@ -326,7 +327,8 @@ function remainingToInvoiceQty(orderedQty, deliveredQty, invoicedQty, hasConfirm
 
 /**
  * Full order remaining summary for invoicing UI/API.
- * @param {{ allowUndelivered?: boolean }} opts - when true (multi-source), remaining = ordered − invoiced
+ * @param {{ allowUndelivered?: boolean }} opts - when true, remaining = ordered − invoiced
+ *   (delivery optional). When false, confirmed deliveries cap billable qty.
  */
 async function getOrderInvoiceRemaining(order, { tx = prisma, allowUndelivered = false } = {}) {
   const orderId = order.id;

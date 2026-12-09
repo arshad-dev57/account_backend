@@ -1,0 +1,12 @@
+{
+  "ignore": [
+    "tmp/*",
+    "tmp/**/*",
+    "storage/*",
+    "storage/**/*",
+    "generated/*",
+    "generated/**/*",
+    "deploy/on-prem/windows/logs/*"
+  ]
+}
+
