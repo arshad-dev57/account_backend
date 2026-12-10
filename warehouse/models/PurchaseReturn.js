@@ -1055,9 +1055,12 @@ class PurchaseReturnModel {
   // ============================================================
   // GET RETURN BY NUMBER
   // ============================================================
-  static async findByReturnNumber(returnNumber) {
-    return await prisma.purchaseReturn.findUnique({
-      where: { returnNumber },
+  static async findByReturnNumber(returnNumber, companyId = null) {
+    return await prisma.purchaseReturn.findFirst({
+      where: {
+        returnNumber,
+        ...(companyId ? { companyId } : {}),
+      },
       include: {
         items: {
           include: {

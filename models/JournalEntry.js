@@ -116,9 +116,12 @@ class JournalEntryModel {
   // ============================================================
   // FIND BY ENTRY NUMBER
   // ============================================================
-  static async findByEntryNumber(entryNumber) {
-    return await prisma.journalEntry.findUnique({
-      where: { entryNumber },
+  static async findByEntryNumber(entryNumber, companyId = null) {
+    return await prisma.journalEntry.findFirst({
+      where: {
+        entryNumber,
+        ...(companyId ? { companyId } : {}),
+      },
       include: {
         creator: {
           select: { id: true, firstName: true, lastName: true, email: true }

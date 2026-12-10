@@ -576,9 +576,12 @@ class PurchasePaymentMakeModel {
   // ============================================================
   // GET PAYMENT BY NUMBER
   // ============================================================
-  static async findByPaymentNumber(paymentNumber) {
-    return await prisma.purchasePaymentMake.findUnique({
-      where: { paymentNumber },
+  static async findByPaymentNumber(paymentNumber, companyId = null) {
+    return await prisma.purchasePaymentMake.findFirst({
+      where: {
+        paymentNumber,
+        ...(companyId ? { companyId } : {}),
+      },
       include: {
         invoicePayments: {
           include: {

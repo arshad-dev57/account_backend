@@ -660,9 +660,12 @@ class SalesPaymentReceivedModel {
   // ============================================================
   // GET PAYMENT BY NUMBER
   // ============================================================
-  static async findByPaymentNumber(paymentNumber) {
-    return await prisma.salesPaymentReceived.findUnique({
-      where: { paymentNumber },
+  static async findByPaymentNumber(paymentNumber, companyId = null) {
+    return await prisma.salesPaymentReceived.findFirst({
+      where: {
+        paymentNumber,
+        ...(companyId ? { companyId } : {}),
+      },
       include: {
         invoicePayments: {
           include: {

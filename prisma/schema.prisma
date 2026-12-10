@@ -3274,7 +3274,7 @@ model ReturnItem {
 
 model Return {
   id           String   @id @default(uuid())
-  returnNumber String   @unique @map("return_number")
+  returnNumber String   @map("return_number")
   returnDate   DateTime @default(now()) @map("return_date")
 
   orderId     String @map("order_id")
@@ -3355,12 +3355,13 @@ model Return {
   @@index([returnDate])
   @@index([isActive])
   @@index([companyId])
+  @@unique([companyId, returnNumber])
   @@map("returns")
 }
 
 model Refund {
   id           String   @id @default(uuid())
-  refundNumber String   @unique @map("refund_number")
+  refundNumber String   @map("refund_number")
   refundDate   DateTime @default(now()) @map("refund_date")
 
   orderId     String? @map("order_id")
@@ -3434,6 +3435,7 @@ model Refund {
   @@index([refundDate])
   @@index([isActive])
   @@index([companyId])
+  @@unique([companyId, refundNumber])
   @@map("refunds")
 }
 
@@ -3770,7 +3772,7 @@ model AccountsPayable {
 
 model SalesPaymentReceived {
   id            String   @id @default(uuid())
-  paymentNumber String   @unique @map("payment_number")
+  paymentNumber String   @map("payment_number")
   paymentDate   DateTime @default(now()) @map("payment_date")
   customerId    String   @map("customer_id")
   customerName  String   @map("customer_name")
@@ -3815,6 +3817,7 @@ model SalesPaymentReceived {
   @@index([isActive])
   @@index([companyId])
   @@index([fiscalYearId])
+  @@unique([companyId, paymentNumber])
   @@map("sales_payments_received")
 }
 
@@ -3847,7 +3850,7 @@ model SalesInvoicePayment {
 
 model PaymentReceived {
   id            String   @id @default(uuid())
-  paymentNumber String   @unique @map("payment_number")
+  paymentNumber String   @map("payment_number")
   paymentDate   DateTime @default(now()) @map("payment_date")
 
   customerId   String @map("customer_id")
@@ -3895,6 +3898,7 @@ model PaymentReceived {
   @@index([paymentDate])
   @@index([companyId])
   @@index([fiscalYearId])
+  @@unique([companyId, paymentNumber])
   @@map("payments_received")
 }
 
@@ -4166,7 +4170,7 @@ model JournalLine {
 
 model JournalEntry {
   id          String    @id @default(uuid())
-  entryNumber String    @unique @map("entry_number")
+  entryNumber String    @map("entry_number")
   date        DateTime  @default(now())
   description String    @default("")
   reference   String    @default("")
@@ -4213,6 +4217,7 @@ model JournalEntry {
   @@index([companyId])
   @@index([fiscalYearId])
   @@index([locationId])
+  @@unique([companyId, entryNumber])
   @@map("journal_entries")
 }
 
@@ -4284,7 +4289,7 @@ model Bill {
 
 model Income {
   id           String   @id @default(uuid())
-  incomeNumber String   @unique @map("income_number")
+  incomeNumber String   @map("income_number")
   date         DateTime @default(now())
   incomeType   String   @map("income_type")
   customerId   String?  @map("customer_id")
@@ -4340,6 +4345,7 @@ model Income {
   @@index([companyId])
   @@index([fiscalYearId])
   @@index([locationId])
+  @@unique([companyId, incomeNumber])
   @@map("incomes")
 }
 
@@ -4349,7 +4355,7 @@ model Income {
 
 model Expense {
   id            String   @id @default(uuid())
-  expenseNumber String   @unique @map("expense_number")
+  expenseNumber String   @map("expense_number")
   date          DateTime @default(now())
   expenseType   String   @map("expense_type")
   vendorId      String?  @map("vendor_id")
@@ -4415,6 +4421,7 @@ model Expense {
   @@index([locationId])
   @@index([departmentId])
   @@index([costCenterId])
+  @@unique([companyId, expenseNumber])
   @@map("expenses")
 }
 
@@ -4547,7 +4554,7 @@ model TrialBalanceView {
 // ============================================================
 model PaymentMade {
   id            String   @id @default(uuid())
-  paymentNumber String   @unique @map("payment_number")
+  paymentNumber String   @map("payment_number")
   paymentDate   DateTime @default(now()) @map("payment_date")
 
   supplierId   String @map("supplier_id")
@@ -4594,6 +4601,7 @@ model PaymentMade {
   @@index([paymentMethod])
   @@index([companyId])
   @@index([fiscalYearId])
+  @@unique([companyId, paymentNumber])
   @@map("payments_made")
 }
 
@@ -4622,7 +4630,7 @@ model PurchasePaymentInvoice {
 
 model PurchasePaymentMake {
   id            String   @id @default(uuid())
-  paymentNumber String   @unique @map("payment_number")
+  paymentNumber String   @map("payment_number")
   paymentDate   DateTime @default(now()) @map("payment_date")
 
   supplierId   String @map("supplier_id")
@@ -4681,6 +4689,7 @@ model PurchasePaymentMake {
   @@index([fiscalYearId])
   @@index([currencyId])
   @@index([baseCurrencyId])
+  @@unique([companyId, paymentNumber])
   @@map("purchase_payments_make")
 }
 
@@ -4739,7 +4748,7 @@ model PurchaseReturnItem {
 
 model PurchaseReturn {
   id           String   @id @default(uuid())
-  returnNumber String   @unique @map("return_number")
+  returnNumber String   @map("return_number")
   returnDate   DateTime @default(now()) @map("return_date")
 
   supplierId   String @map("supplier_id")
@@ -4811,6 +4820,7 @@ model PurchaseReturn {
   @@index([fiscalYearId])
   @@index([currencyId])
   @@index([baseCurrencyId])
+  @@unique([companyId, returnNumber])
   @@map("purchase_returns")
 }
 
@@ -6665,7 +6675,7 @@ model TaxTransaction {
 
 model ManufacturingBOM {
   id                 String    @id @default(uuid())
-  bomNumber          String    @unique @map("bom_number")
+  bomNumber          String    @map("bom_number")
   productId          String    @map("product_id")
   productName        String    @map("product_name")
   version            String    @default("1.0")
@@ -6734,6 +6744,7 @@ model ManufacturingBOM {
   @@index([status])
   @@index([companyId])
   @@index([locationId])
+  @@unique([companyId, bomNumber])
   @@map("manufacturing_boms")
 }
 
@@ -6773,7 +6784,7 @@ model ManufacturingBOMComponent {
 
 model ManufacturingRouting {
   id                 String  @id @default(uuid())
-  routingNumber      String  @unique @map("routing_number")
+  routingNumber      String  @map("routing_number")
   productId          String  @map("product_id")
   productName        String  @map("product_name")
   version            String  @default("1.0")
@@ -6803,6 +6814,7 @@ model ManufacturingRouting {
   @@index([productId])
   @@index([status])
   @@index([companyId])
+  @@unique([companyId, routingNumber])
   @@map("manufacturing_routings")
 }
 
@@ -6839,7 +6851,7 @@ model ManufacturingRoutingOperation {
 
 model ManufacturingWorkCenter {
   id                String  @id @default(uuid())
-  workCenterCode    String  @unique @map("work_center_code")
+  workCenterCode    String  @map("work_center_code")
   name              String
   department        String?
   locationId        String? @map("location_id")
@@ -6882,12 +6894,13 @@ model ManufacturingWorkCenter {
   @@index([workstationTypeId])
   @@index([status])
   @@index([companyId])
+  @@unique([companyId, workCenterCode])
   @@map("manufacturing_work_centers")
 }
 
 model ManufacturingMachine {
   id                  String    @id @default(uuid())
-  machineCode         String    @unique @map("machine_code")
+  machineCode         String    @map("machine_code")
   name                String
   serialNumber        String?   @map("serial_number")
   model               String?
@@ -6938,6 +6951,7 @@ model ManufacturingMachine {
   @@index([companyId])
   @@index([owningCompanyId])
   @@index([operatingCompanyId])
+  @@unique([companyId, machineCode])
   @@map("manufacturing_machines")
 }
 
@@ -7021,7 +7035,7 @@ model ManufacturingProductionOrder {
 
 model ManufacturingWorkOrder {
   id                String    @id @default(uuid())
-  workOrderNumber   String    @unique @map("work_order_number")
+  workOrderNumber   String    @map("work_order_number")
   namingSeries      String    @default("PO-JOB.#####") @map("naming_series")
   productionOrderId String    @map("production_order_id")
   operationName     String    @map("operation_name")
@@ -7103,6 +7117,7 @@ model ManufacturingWorkOrder {
   @@index([workCenterId])
   @@index([status])
   @@index([companyId])
+  @@unique([companyId, workOrderNumber])
   @@map("manufacturing_work_orders")
 }
 
@@ -7112,7 +7127,7 @@ model ManufacturingWorkOrder {
 
 model ManufacturingMaterialReservation {
   id                String  @id @default(uuid())
-  reservationNumber String  @unique @map("reservation_number")
+  reservationNumber String  @map("reservation_number")
   productionOrderId String  @map("production_order_id")
   componentId       String  @map("component_id")
   componentName     String  @map("component_name")
@@ -7145,6 +7160,7 @@ model ManufacturingMaterialReservation {
   @@index([componentId])
   @@index([status])
   @@index([companyId])
+  @@unique([companyId, reservationNumber])
   @@map("manufacturing_material_reservations")
 }
 
@@ -7154,7 +7170,7 @@ model ManufacturingMaterialReservation {
 
 model ManufacturingMaterialIssue {
   id                String   @id @default(uuid())
-  issueNumber       String   @unique @map("issue_number")
+  issueNumber       String   @map("issue_number")
   reservationId     String?  @map("reservation_id")
   productionOrderId String   @map("production_order_id")
   componentId       String   @map("component_id")
@@ -7192,6 +7208,7 @@ model ManufacturingMaterialIssue {
   @@index([productionOrderId])
   @@index([componentId])
   @@index([companyId])
+  @@unique([companyId, issueNumber])
   @@map("manufacturing_material_issues")
 }
 
@@ -7281,7 +7298,7 @@ model ManufacturingWIP {
 
 model ManufacturingScrap {
   id                String   @id @default(uuid())
-  scrapNumber       String   @unique @map("scrap_number")
+  scrapNumber       String   @map("scrap_number")
   productionOrderId String   @map("production_order_id")
   workOrderId       String?  @map("work_order_id")
   productId         String?  @map("product_id")
@@ -7321,6 +7338,7 @@ model ManufacturingScrap {
   @@index([productionOrderId])
   @@index([scrapDate])
   @@index([companyId])
+  @@unique([companyId, scrapNumber])
   @@map("manufacturing_scraps")
 }
 
@@ -7363,7 +7381,7 @@ model ManufacturingByProduct {
 
 model ManufacturingRework {
   id                String   @id @default(uuid())
-  reworkNumber      String   @unique @map("rework_number")
+  reworkNumber      String   @map("rework_number")
   productionOrderId String   @map("production_order_id")
   workOrderId       String?  @map("work_order_id")
   productId         String   @map("product_id")
@@ -7400,6 +7418,7 @@ model ManufacturingRework {
   @@index([productionOrderId])
   @@index([status])
   @@index([companyId])
+  @@unique([companyId, reworkNumber])
   @@map("manufacturing_reworks")
 }
 
@@ -7409,7 +7428,7 @@ model ManufacturingRework {
 
 model ManufacturingQualityInspection {
   id                String   @id @default(uuid())
-  inspectionNumber  String   @unique @map("inspection_number")
+  inspectionNumber  String   @map("inspection_number")
   productionOrderId String   @map("production_order_id")
   workOrderId       String?  @map("work_order_id")
   productId         String   @map("product_id")
@@ -7447,6 +7466,7 @@ model ManufacturingQualityInspection {
   @@index([result])
   @@index([companyId])
   @@index([inspectorUserId])
+  @@unique([companyId, inspectionNumber])
   @@map("manufacturing_quality_inspections")
 }
 
@@ -7473,7 +7493,7 @@ model ManufacturingQualityParameter {
 
 model ManufacturingMaintenanceRequest {
   id            String   @id @default(uuid())
-  requestNumber String   @unique @map("request_number")
+  requestNumber String   @map("request_number")
   machineId     String   @map("machine_id")
   requestType   String   @map("request_type") // Preventive | Corrective | Breakdown
   priority      String   @default("Normal") // Low | Normal | High | Urgent
@@ -7502,6 +7522,7 @@ model ManufacturingMaintenanceRequest {
   @@index([machineId])
   @@index([status])
   @@index([companyId])
+  @@unique([companyId, requestNumber])
   @@map("manufacturing_maintenance_requests")
 }
 
@@ -7551,7 +7572,7 @@ model ManufacturingMaintenanceOrder {
 
 model ManufacturingSubcontractVendor {
   id             String   @id @default(uuid())
-  vendorCode     String   @unique @map("vendor_code")
+  vendorCode     String   @map("vendor_code")
   name           String
   contactPerson  String?  @map("contact_person")
   email          String?
@@ -7582,6 +7603,7 @@ model ManufacturingSubcontractVendor {
   @@index([vendorCode])
   @@index([status])
   @@index([companyId])
+  @@unique([companyId, vendorCode])
   @@map("manufacturing_subcontract_vendors")
 }
 
@@ -7669,7 +7691,7 @@ model ManufacturingSubcontractMaterialReceived {
 
 model ManufacturingMRP {
   id          String   @id @default(uuid())
-  mrpNumber   String   @unique @map("mrp_number")
+  mrpNumber   String   @map("mrp_number")
   runDate     DateTime @map("run_date")
   periodStart DateTime @map("period_start")
   periodEnd   DateTime @map("period_end")
@@ -7690,6 +7712,7 @@ model ManufacturingMRP {
   @@index([mrpNumber])
   @@index([runDate])
   @@index([companyId])
+  @@unique([companyId, mrpNumber])
   @@map("manufacturing_mrps")
 }
 
@@ -7717,7 +7740,7 @@ model ManufacturingMRPItem {
 
 model ManufacturingMPS {
   id              String  @id @default(uuid())
-  mpsNumber       String  @unique @map("mps_number")
+  mpsNumber       String  @map("mps_number")
   productId       String  @map("product_id")
   productName     String  @map("product_name")
   week            String
@@ -7748,12 +7771,13 @@ model ManufacturingMPS {
   @@index([week])
   @@index([year])
   @@index([companyId])
+  @@unique([companyId, mpsNumber])
   @@map("manufacturing_mps")
 }
 
 model ManufacturingDemand {
   id           String   @id @default(uuid())
-  demandNumber String   @unique @map("demand_number")
+  demandNumber String   @map("demand_number")
   productId    String   @map("product_id")
   productName  String   @map("product_name")
   demandType   String   @map("demand_type") // SalesOrder | Forecast | Manual
@@ -7783,6 +7807,7 @@ model ManufacturingDemand {
   @@index([requiredDate])
   @@index([status])
   @@index([companyId])
+  @@unique([companyId, demandNumber])
   @@map("manufacturing_demands")
 }
 
@@ -7906,7 +7931,7 @@ model ManufacturingWorkstationType {
 
 model ManufacturingProductionPlan {
   id                           String    @id @default(uuid())
-  name                         String    @unique
+  name                         String    
   namingSeries                 String    @default("MFG-PP-.YYYY.-") @map("naming_series")
   getItemsFrom                 String?   @map("get_items_from")
   postingDate                  DateTime  @map("posting_date")
@@ -7954,12 +7979,13 @@ model ManufacturingProductionPlan {
 
   @@index([status])
   @@index([companyId])
+  @@unique([companyId, name])
   @@map("manufacturing_production_plans")
 }
 
 model ManufacturingDowntimeEntry {
   id            String   @id @default(uuid())
-  name          String   @unique
+  name          String   
   workstationId String   @map("workstation_id")
   operatorId    String?  @map("operator_id")
   fromTime      DateTime @map("from_time")
@@ -7979,6 +8005,7 @@ model ManufacturingDowntimeEntry {
 
   @@index([workstationId])
   @@index([companyId])
+  @@unique([companyId, name])
   @@map("manufacturing_downtime_entries")
 }
 
@@ -8004,7 +8031,7 @@ model ManufacturingPlantFloor {
 
 model ManufacturingStockEntry {
   id             String   @id @default(uuid())
-  name           String   @unique
+  name           String   
   purpose        String   @default("Material Transfer for Manufacture")
   workOrderId    String?  @map("work_order_id")
   bomId          String?  @map("bom_id")
@@ -8027,12 +8054,13 @@ model ManufacturingStockEntry {
 
   @@index([companyId])
   @@index([status])
+  @@unique([companyId, name])
   @@map("manufacturing_stock_entries")
 }
 
 model ManufacturingItemLeadTime {
   id              String  @id @default(uuid())
-  name            String  @unique
+  name            String  
   itemId          String  @map("item_id")
   itemName        String  @default("") @map("item_name")
   leadTimeDays    Float   @default(0) @map("lead_time_days")
@@ -8050,12 +8078,13 @@ model ManufacturingItemLeadTime {
 
   @@index([companyId])
   @@index([itemId])
+  @@unique([companyId, name])
   @@map("manufacturing_item_lead_times")
 }
 
 model ManufacturingSalesForecast {
   id       String    @id @default(uuid())
-  name     String    @unique
+  name     String    
   fromDate DateTime? @map("from_date")
   toDate   DateTime? @map("to_date")
   status   String    @default("Draft")
@@ -8072,12 +8101,13 @@ model ManufacturingSalesForecast {
   company Company @relation("ManufacturingSalesForecastCompany", fields: [companyId], references: [id])
 
   @@index([companyId])
+  @@unique([companyId, name])
   @@map("manufacturing_sales_forecasts")
 }
 
 model ManufacturingBomCreator {
   id         String  @id @default(uuid())
-  name       String  @unique
+  name       String  
   designName String? @map("design_name")
   itemId     String? @map("item_id")
   itemName   String  @default("") @map("item_name")
@@ -8098,12 +8128,13 @@ model ManufacturingBomCreator {
   company Company @relation("ManufacturingBomCreatorCompany", fields: [companyId], references: [id])
 
   @@index([companyId])
+  @@unique([companyId, name])
   @@map("manufacturing_bom_creators")
 }
 
 model ManufacturingBomUpdateTool {
   id           String  @id @default(uuid())
-  name         String  @unique
+  name         String  
   currentBomId String? @map("current_bom_id")
   newBomId     String? @map("new_bom_id")
   replaceBom   Boolean @default(false) @map("replace_bom")
@@ -8120,6 +8151,7 @@ model ManufacturingBomUpdateTool {
   company Company @relation("ManufacturingBomUpdateToolCompany", fields: [companyId], references: [id])
 
   @@index([companyId])
+  @@unique([companyId, name])
   @@map("manufacturing_bom_update_tools")
 }
 
@@ -8310,7 +8342,7 @@ model HrGeneratedDocument {
 
 model InternalTransfer {
   id             String    @id @default(uuid())
-  transferNumber String    @unique @map("transfer_number")
+  transferNumber String    @map("transfer_number")
   companyId      String    @map("company_id")
   transferDate   DateTime  @map("transfer_date")
   fromLocationId String    @map("from_location_id")
@@ -8351,6 +8383,7 @@ model InternalTransfer {
   @@index([toLocationId])
   @@index([status])
   @@index([createdAt])
+  @@unique([companyId, transferNumber])
   @@map("internal_transfers")
 }
 
@@ -8446,7 +8479,7 @@ model Salesperson {
 
 model StockWriteOff {
   id             String   @id @default(uuid())
-  writeOffNumber String   @unique @map("write_off_number")
+  writeOffNumber String   @map("write_off_number")
   writeOffDate   DateTime @default(now()) @map("write_off_date")
   status         String   @default("Draft") @map("status") // Draft | Submitted | Approved | Rejected | Posted
   reason         String   @map("reason") // Expired | Damaged | Broken | Spoiled | Missing | Obsolete | Quality Issue | Other
@@ -8484,6 +8517,7 @@ model StockWriteOff {
   @@index([locationId])
   @@index([status])
   @@index([writeOffDate])
+  @@unique([companyId, writeOffNumber])
   @@map("stock_write_offs")
 }
 

@@ -247,9 +247,12 @@ class RefundModel {
   // ============================================================
   // FIND REFUND BY REFUND NUMBER
   // ============================================================
-  static async findByRefundNumber(refundNumber) {
-    return await prisma.refund.findUnique({
-      where: { refundNumber },
+  static async findByRefundNumber(refundNumber, companyId = null) {
+    return await prisma.refund.findFirst({
+      where: {
+        refundNumber,
+        ...(companyId ? { companyId } : {}),
+      },
       include: {
         creator: {
           select: { id: true, firstName: true, lastName: true, email: true }

@@ -333,9 +333,12 @@ class ReturnModel {
   // ============================================================
   // FIND RETURN BY RETURN NUMBER
   // ============================================================
-  static async findByReturnNumber(returnNumber) {
-    return await prisma.return.findUnique({
-      where: { returnNumber },
+  static async findByReturnNumber(returnNumber, companyId = null) {
+    return await prisma.return.findFirst({
+      where: {
+        returnNumber,
+        ...(companyId ? { companyId } : {}),
+      },
       include: {
         items: true,
         creator: {
