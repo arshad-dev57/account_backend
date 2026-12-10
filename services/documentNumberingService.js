@@ -3,7 +3,7 @@
 /**
  * Company-scoped document numbering.
  * Settings → Invoice Numbers drives prefixes + counters for sales, purchases,
- * import, export and related create flows.
+ * import, export, manufacturing and related create flows.
  */
 
 const prisma = require('../prisma/client');
@@ -46,6 +46,32 @@ const DOCUMENT_TYPE_CATALOG = [
   { documentType: 'export-dispatch', label: 'Export Dispatch', prefix: 'EDISP', padLength: 4, sortOrder: 290 },
   { documentType: 'export-receipt', label: 'Export Receipt', prefix: 'XRCP', padLength: 4, sortOrder: 300 },
   { documentType: 'export-expense', label: 'Export Expense', prefix: 'XEXP', padLength: 4, sortOrder: 310 },
+  // Manufacturing (Settings → Invoice Numbers → Manufacturing)
+  { documentType: 'mfg-bom', label: 'BOM', prefix: 'BOM', padLength: 4, sortOrder: 400 },
+  { documentType: 'mfg-routing', label: 'Routing', prefix: 'RT', padLength: 4, sortOrder: 410 },
+  { documentType: 'mfg-workstation', label: 'Workstation', prefix: 'WS', padLength: 4, sortOrder: 420 },
+  { documentType: 'mfg-machine', label: 'Machine', prefix: 'MC', padLength: 4, sortOrder: 430 },
+  { documentType: 'mfg-work-order', label: 'Work Order', prefix: 'MFGWO', padLength: 4, sortOrder: 440 },
+  { documentType: 'mfg-job-card', label: 'Job Card', prefix: 'JC', padLength: 4, sortOrder: 450 },
+  { documentType: 'mfg-downtime', label: 'Downtime Entry', prefix: 'DT', padLength: 4, sortOrder: 460 },
+  { documentType: 'mfg-production-plan', label: 'Production Plan', prefix: 'MFGPP', padLength: 4, sortOrder: 470 },
+  { documentType: 'mfg-stock-entry', label: 'Stock Entry', prefix: 'MATSTE', padLength: 4, sortOrder: 480 },
+  { documentType: 'mfg-mps', label: 'Master Production Schedule', prefix: 'MPS', padLength: 4, sortOrder: 490 },
+  { documentType: 'mfg-mrp', label: 'MRP Run', prefix: 'MRP', padLength: 4, sortOrder: 500 },
+  { documentType: 'mfg-material-reservation', label: 'Material Reservation', prefix: 'RES', padLength: 4, sortOrder: 510 },
+  { documentType: 'mfg-material-issue', label: 'Material Issue', prefix: 'ISS', padLength: 4, sortOrder: 520 },
+  { documentType: 'mfg-scrap', label: 'Scrap', prefix: 'SCR', padLength: 4, sortOrder: 530 },
+  { documentType: 'mfg-rework', label: 'Rework', prefix: 'RW', padLength: 4, sortOrder: 540 },
+  { documentType: 'mfg-quality-inspection', label: 'Quality Inspection', prefix: 'QI', padLength: 4, sortOrder: 550 },
+  { documentType: 'mfg-maintenance-request', label: 'Maintenance Request', prefix: 'MR', padLength: 4, sortOrder: 560 },
+  { documentType: 'mfg-maintenance-order', label: 'Maintenance Order', prefix: 'MNT', padLength: 4, sortOrder: 570 },
+  { documentType: 'mfg-subcontract-vendor', label: 'Subcontract Vendor', prefix: 'SCV', padLength: 4, sortOrder: 580 },
+  { documentType: 'mfg-subcontract-order', label: 'Subcontract Order', prefix: 'SCO', padLength: 4, sortOrder: 590 },
+  { documentType: 'mfg-demand', label: 'Demand', prefix: 'DEM', padLength: 4, sortOrder: 600 },
+  { documentType: 'mfg-bom-creator', label: 'BOM Creator', prefix: 'BOMC', padLength: 4, sortOrder: 610 },
+  { documentType: 'mfg-bom-update-tool', label: 'BOM Update Tool', prefix: 'BOMUT', padLength: 4, sortOrder: 620 },
+  { documentType: 'mfg-item-listing', label: 'Item Listing', prefix: 'ILT', padLength: 4, sortOrder: 630 },
+  { documentType: 'mfg-shop-floor', label: 'Shop Floor Doc', prefix: 'SF', padLength: 4, sortOrder: 640 },
 ];
 
 /** Map legacy / module prefixes → documentType for allocate-by-prefix helpers. */
@@ -85,6 +111,65 @@ const PREFIX_TO_DOCUMENT_TYPE = {
   EDISP: 'export-dispatch',
   XRCP: 'export-receipt',
   XEXP: 'export-expense',
+  // Manufacturing (normalized prefixes — hyphens stripped)
+  BOM: 'mfg-bom',
+  RT: 'mfg-routing',
+  WS: 'mfg-workstation',
+  WC: 'mfg-workstation',
+  MC: 'mfg-machine',
+  MFGWO: 'mfg-work-order',
+  MO: 'mfg-work-order',
+  JC: 'mfg-job-card',
+  WO: 'mfg-job-card',
+  POJOB: 'mfg-job-card',
+  DT: 'mfg-downtime',
+  MFGPP: 'mfg-production-plan',
+  MATSTE: 'mfg-stock-entry',
+  MPS: 'mfg-mps',
+  MRP: 'mfg-mrp',
+  RES: 'mfg-material-reservation',
+  ISS: 'mfg-material-issue',
+  SCR: 'mfg-scrap',
+  RW: 'mfg-rework',
+  QI: 'mfg-quality-inspection',
+  MR: 'mfg-maintenance-request',
+  MNT: 'mfg-maintenance-order',
+  SCV: 'mfg-subcontract-vendor',
+  SCO: 'mfg-subcontract-order',
+  DEM: 'mfg-demand',
+  BOMC: 'mfg-bom-creator',
+  BOMUT: 'mfg-bom-update-tool',
+  ILT: 'mfg-item-listing',
+  SF: 'mfg-shop-floor',
+};
+
+/** Manufacturing docs registry / resource key → documentType */
+const MFG_RESOURCE_TO_DOCUMENT_TYPE = {
+  bom: 'mfg-bom',
+  routing: 'mfg-routing',
+  workstation: 'mfg-workstation',
+  'work-centers': 'mfg-workstation',
+  machines: 'mfg-machine',
+  'work-order': 'mfg-work-order',
+  'production-orders': 'mfg-work-order',
+  'job-card': 'mfg-job-card',
+  'work-orders': 'mfg-job-card',
+  'downtime-entry': 'mfg-downtime',
+  'production-plan': 'mfg-production-plan',
+  'stock-entry': 'mfg-stock-entry',
+  mps: 'mfg-mps',
+  'material-reservations': 'mfg-material-reservation',
+  'material-issues': 'mfg-material-issue',
+  scraps: 'mfg-scrap',
+  reworks: 'mfg-rework',
+  'quality-inspections': 'mfg-quality-inspection',
+  'maintenance-requests': 'mfg-maintenance-request',
+  'maintenance-orders': 'mfg-maintenance-order',
+  'subcontract-vendors': 'mfg-subcontract-vendor',
+  'subcontract-orders': 'mfg-subcontract-order',
+  demands: 'mfg-demand',
+  'bom-creator': 'mfg-bom-creator',
+  'bom-update-tool': 'mfg-bom-update-tool',
 };
 
 function normalizePrefix(value, fallback = 'DOC') {
@@ -390,14 +475,36 @@ async function isManualAllowed(companyId, client = db()) {
   return Boolean(setting.allowManualInvoiceNumber);
 }
 
+/**
+ * Allocate a manufacturing document number from Settings → Invoice Numbers.
+ * Prefers resource/documentType mapping; falls back to prefix mapping.
+ */
+async function allocateManufacturingNumber(companyId, { resource, documentType, prefix, tx, manualNumber } = {}) {
+  const type =
+    (documentType && String(documentType).trim()) ||
+    (resource && MFG_RESOURCE_TO_DOCUMENT_TYPE[String(resource)]) ||
+    null;
+  if (type) {
+    return allocateNextNumber(companyId, type, { tx, manualNumber });
+  }
+  if (prefix) {
+    return allocateNextNumberByPrefix(companyId, prefix, { tx, manualNumber });
+  }
+  throw Object.assign(new Error('Manufacturing number requires resource, documentType, or prefix'), {
+    statusCode: 400,
+  });
+}
+
 module.exports = {
   DOCUMENT_TYPE_CATALOG,
   PREFIX_TO_DOCUMENT_TYPE,
+  MFG_RESOURCE_TO_DOCUMENT_TYPE,
   formatDocumentNumber,
   ensureCompanySeries,
   getSettings,
   updateSettings,
   allocateNextNumber,
   allocateNextNumberByPrefix,
+  allocateManufacturingNumber,
   isManualAllowed,
 };

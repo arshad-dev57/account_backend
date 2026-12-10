@@ -1,8 +1,7 @@
 'use strict';
 
 /**
- * ERPNext Manufacturing sidebar reports.
- * Each report reads company-scoped manufacturing tables (same data the DocTypes write).
+ * Manufacturing sidebar reports — company-scoped production data.
  */
 
 const prisma = require('../prisma/client');
@@ -14,8 +13,9 @@ function badRequest(message) {
 }
 
 function range(query, fallbackDays = 30) {
-  const to = query.to ? new Date(`${String(query.to).slice(0, 10)}T00:00:00.000Z`) : null;
+  // Inclusive calendar days: from = start of day, to = end of day (UTC).
   const from = query.from ? new Date(`${String(query.from).slice(0, 10)}T00:00:00.000Z`) : null;
+  const to = query.to ? new Date(`${String(query.to).slice(0, 10)}T23:59:59.999Z`) : null;
   if (to && Number.isNaN(to.getTime())) throw badRequest('Invalid "to" date');
   if (from && Number.isNaN(from.getTime())) throw badRequest('Invalid "from" date');
   if (from && to && from > to) throw badRequest('Start date must be before end date');
@@ -366,6 +366,30 @@ const reports = {
     ],
     async build(companyId, query) {
       const { from, to } = range(query, 90);
+      // Prefer issued materials (live production path). Fall back to consumption rows.
+      const issues = await prisma.manufacturingMaterialIssue.findMany({
+        where: {
+          companyId,
+          OR: [
+            { issueDate: { gte: from, lte: to } },
+            { createdAt: { gte: from, lte: to } }
+          ]
+        },
+        include: {
+          productionOrder: { select: { orderNumber: true } }
+        },
+        orderBy: { issueDate: 'desc' },
+        take: 500
+      });
+      if (issues.length) {
+        return issues.map((r) => ({
+          orderNumber: r.productionOrder?.orderNumber || '',
+          componentName: r.componentName || '',
+          consumedQuantity: r.issuedQuantity,
+          unitOfMeasure: r.unitOfMeasure || '',
+          consumptionDate: r.issueDate || r.createdAt
+        }));
+      }
       const rows = await prisma.manufacturingMaterialConsumption.findMany({
         where: { companyId, consumptionDate: { gte: from, lte: to } },
         include: { productionOrder: { select: { orderNumber: true } } },

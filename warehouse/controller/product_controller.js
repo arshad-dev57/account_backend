@@ -202,6 +202,7 @@ const getProducts = async (req, res) => {
       categoryId,
       categoryIds,
       supplierId,
+      productType,
       stockStatus,
       minPrice,
       maxPrice,
@@ -227,8 +228,13 @@ const getProducts = async (req, res) => {
         { sku: { contains: searchQuery, mode: 'insensitive' } },
         { barcodeNumber: { contains: searchQuery, mode: 'insensitive' } },
         { qrCode: { contains: searchQuery, mode: 'insensitive' } },
-        { description: { contains: searchQuery, mode: 'insensitive' } }
+        { description: { contains: searchQuery, mode: 'insensitive' } },
+        { productType: { contains: searchQuery, mode: 'insensitive' } },
       ];
+    }
+
+    if (productType && String(productType).trim() && String(productType).trim().toLowerCase() !== 'all') {
+      filter.productType = { equals: String(productType).trim(), mode: 'insensitive' };
     }
 
     if (categoryIds) {

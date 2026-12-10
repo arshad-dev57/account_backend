@@ -1,8 +1,8 @@
 'use strict';
 
 /**
- * ERPNext-shaped Manufacturing documents HTTP layer.
- * Mirrors hrDocumentController: workspace nav, descriptors, CRUD, actions.
+ * Manufacturing documents HTTP layer.
+ * Workspace nav, descriptors, CRUD, and workflow actions.
  */
 
 const docs = require('../services/mfgDocumentService');
@@ -201,9 +201,7 @@ module.exports = {
   update: wrap((req) => docs.update(req.params.resource, req.params.id, req, req.body)),
   remove: wrap((req) => docs.remove(req.params.resource, req.params.id, req)),
   action: wrap((req) => docs.runAction(req.params.resource, req.params.id, req.params.key, req, req.body)),
-  button: wrap(async () => {
-    throw new docs.HttpError(400, 'No buttons configured');
-  }),
+  button: wrap((req) => docs.runButton(req.params.resource, req.params.id, req.params.key, req, req.body)),
   timeline: wrap(async () => ({
     comments: [],
     activity: [],

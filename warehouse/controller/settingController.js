@@ -81,6 +81,46 @@ const getSettings = async (req, res) => {
       }
     }
 
+    // Product type pickers: ensure a rich searchable type catalog exists
+    if (category === 'productType' && seedCompanyId) {
+      try {
+        const defaults = [
+          { name: 'Physical', isDefault: true },
+          { name: 'Digital' },
+          { name: 'Service' },
+          { name: 'Hybrid' },
+          { name: 'Raw Material' },
+          { name: 'Finished Good' },
+          { name: 'Semi Finished' },
+          { name: 'Consumable' },
+          { name: 'Packaging' },
+          { name: 'Spare Part' },
+          { name: 'Trading Goods' },
+          { name: 'Component' },
+          { name: 'Accessory' },
+          { name: 'Tool' },
+          { name: 'Asset' },
+        ];
+        const existing = await Setting.findByCategory('productType', seedCompanyId, false);
+        const have = new Set((existing || []).map((s) => String(s.name || '').toLowerCase()));
+        let order = (existing || []).length;
+        for (const row of defaults) {
+          if (have.has(row.name.toLowerCase())) continue;
+          await Setting.create({
+            category: 'productType',
+            name: row.name,
+            isDefault: Boolean(row.isDefault),
+            displayOrder: order++,
+            isActive: true,
+            createdBy: req.user?.id || 'SYSTEM',
+            companyId: seedCompanyId,
+          });
+        }
+      } catch (seedErr) {
+        console.warn('[getSettings] productType seed warning:', seedErr.message);
+      }
+    }
+
     // Prefer active company id so pickers/pages match the selected company
     const listCompanyId = seedCompanyId || companyId;
 
@@ -441,11 +481,22 @@ const seedDefaultSettings = async (req, res) => {
     const companyId = resolveCompanyId(req);
     
     const defaultSettings = [
-      // Product Settings
+      // Product Settings — broad catalog types (searchable in product form + list filter)
       { category: 'productType', name: 'Physical', isDefault: true },
       { category: 'productType', name: 'Digital' },
       { category: 'productType', name: 'Service' },
       { category: 'productType', name: 'Hybrid' },
+      { category: 'productType', name: 'Raw Material' },
+      { category: 'productType', name: 'Finished Good' },
+      { category: 'productType', name: 'Semi Finished' },
+      { category: 'productType', name: 'Consumable' },
+      { category: 'productType', name: 'Packaging' },
+      { category: 'productType', name: 'Spare Part' },
+      { category: 'productType', name: 'Trading Goods' },
+      { category: 'productType', name: 'Component' },
+      { category: 'productType', name: 'Accessory' },
+      { category: 'productType', name: 'Tool' },
+      { category: 'productType', name: 'Asset' },
       
       { category: 'rackLocation', name: 'A-1-B1', metadata: { zone: 'Zone A' } },
       { category: 'rackLocation', name: 'B-2-C3', metadata: { zone: 'Zone B' } },

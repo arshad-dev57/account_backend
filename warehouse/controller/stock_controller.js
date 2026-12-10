@@ -598,7 +598,14 @@ const getStockHistory = async (req, res) => {
   try {
     const companyId = req.user.companyId;
     const { productId } = req.params;
-    const { page = 1, limit = 20 } = req.query;
+    const {
+      page = 1,
+      limit = 20,
+      startDate,
+      endDate,
+      locationId,
+      order = 'desc',
+    } = req.query;
 
     // ✅ Product must belong to company
     const product = await prisma.product.findFirst({
@@ -616,31 +623,46 @@ const getStockHistory = async (req, res) => {
     }
 
     const pageNum = parseInt(page);
-    const limitNum = parseInt(limit);
+    const limitNum = Math.min(500, Math.max(1, parseInt(limit) || 20));
     const skip = (pageNum - 1) * limitNum;
+    const sortAsc = String(order).toLowerCase() === 'asc';
+
+    const where = {
+      productId: productId,
+      companyId: companyId,
+    };
+    if (locationId) where.locationId = String(locationId);
+    if (startDate || endDate) {
+      where.createdAt = {};
+      if (startDate) where.createdAt.gte = new Date(startDate);
+      if (endDate) {
+        const end = new Date(endDate);
+        end.setHours(23, 59, 59, 999);
+        where.createdAt.lte = end;
+      }
+    }
 
     // ✅ Movements must belong to company
     const [movements, total] = await Promise.all([
       prisma.stockMovement.findMany({
-        where: {
-          productId: productId,
-          companyId: companyId // 👈 CRITICAL
-        },
+        where,
         skip,
         take: limitNum,
-        orderBy: { createdAt: 'desc' }
+        orderBy: { createdAt: sortAsc ? 'asc' : 'desc' },
       }),
-      prisma.stockMovement.count({
-        where: {
-          productId: productId,
-          companyId: companyId
-        }
-      })
+      prisma.stockMovement.count({ where }),
     ]);
 
     res.status(200).json({
       success: true,
       data: movements,
+      product: {
+        id: product.id,
+        name: product.name,
+        sku: product.sku,
+        currentStock: product.currentStock,
+        stockUnitName: product.stockUnitName,
+      },
       pagination: {
         page: pageNum,
         limit: limitNum,
@@ -667,7 +689,17 @@ const getStockHistory = async (req, res) => {
 const getAllStockHistory = async (req, res) => {
   try {
     const companyId = req.user.companyId;
-    const { page = 1, limit = 50, type, search, startDate, endDate, locationId } = req.query;
+    const {
+      page = 1,
+      limit = 50,
+      type,
+      search,
+      startDate,
+      endDate,
+      locationId,
+      productId,
+      order = 'desc',
+    } = req.query;
 
     // ✅ Base filter with companyId
     const filter = {
@@ -678,9 +710,14 @@ const getAllStockHistory = async (req, res) => {
       filter.locationId = locationId;
     }
 
+    if (productId) {
+      filter.productId = String(productId);
+    }
+
     const pageNum = parseInt(page);
-    const limitNum = parseInt(limit);
+    const limitNum = Math.min(500, Math.max(1, parseInt(limit) || 50));
     const skip = (pageNum - 1) * limitNum;
+    const sortAsc = String(order).toLowerCase() === 'asc';
 
     if (type && type !== 'all') {
       filter.type = type === 'in' ? 'stock_in' : 'stock_out';
@@ -713,7 +750,7 @@ const getAllStockHistory = async (req, res) => {
         where: filter,
         skip,
         take: limitNum,
-        orderBy: { createdAt: 'desc' },
+        orderBy: { createdAt: sortAsc ? 'asc' : 'desc' },
         include: {
           product: {
             select: { id: true, name: true, sku: true }

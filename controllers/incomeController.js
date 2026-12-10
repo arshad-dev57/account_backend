@@ -257,6 +257,7 @@ exports.createIncome = async (req, res) => {
       incomeType,
       incomeAccountId,  // ✅ NEW
       customerId,
+      customerName: customerNameInput,
       items,
       amount,
       taxRate,
@@ -371,12 +372,13 @@ exports.createIncome = async (req, res) => {
       finalBankAccountId = null;
     }
 
-    // ─── Get customer name ──────────────────────────────────────
-    let customerName = '';
-    if (customerId) {
+    // ─── Party (optional — standalone receipt, not invoice-linked) ──
+    const resolvedCustomerId = customerId ? String(customerId) : null;
+    let customerName = String(customerNameInput || '').trim();
+    if (resolvedCustomerId) {
       const customer = await prisma.customer.findFirst({
         where: {
-          id: customerId,
+          id: resolvedCustomerId,
           companyId: companyId}
       });
       if (customer) {
@@ -428,7 +430,7 @@ exports.createIncome = async (req, res) => {
       date: formattedDate,
       incomeType,
       incomeAccountId: incomeAccount.id,
-      customerId: customerId || null,
+      customerId: resolvedCustomerId,
       customerName,
       items: finalItems,
       amount: finalAmount,
@@ -696,6 +698,7 @@ exports.updateIncome = async (req, res) => {
       incomeType,
       incomeAccountId,  // ✅ NEW
       customerId,
+      customerName: customerNameInput,
       items,
       amount,
       taxRate,
@@ -735,16 +738,23 @@ exports.updateIncome = async (req, res) => {
       throw err;
     }
 
-    let customerName = existing.customerName;
-    if (customerId) {
-      const customer = await prisma.customer.findFirst({
-        where: {
-          id: customerId,
-          companyId: companyId}
-      });
-      if (customer) {
-        customerName = customer.name;
+    let resolvedCustomerId =
+      customerId !== undefined ? (customerId ? String(customerId) : null) : existing.customerId;
+    let customerName = existing.customerName || '';
+    if (customerId !== undefined) {
+      customerName = String(customerNameInput || '').trim();
+      if (resolvedCustomerId) {
+        const customer = await prisma.customer.findFirst({
+          where: {
+            id: resolvedCustomerId,
+            companyId: companyId}
+        });
+        if (customer) {
+          customerName = customer.name;
+        }
       }
+    } else if (customerNameInput !== undefined) {
+      customerName = String(customerNameInput || '').trim();
     }
 
     const finalPaymentMethod = paymentMethod || existing.paymentMethod || 'Cash';
@@ -793,8 +803,8 @@ exports.updateIncome = async (req, res) => {
       date: date || existing.date,
       incomeType: incomeType || existing.incomeType,
       incomeAccountId: nextIncomeAccountId,
-      customerId: customerId !== undefined ? customerId : existing.customerId,
-      customerName: customerName || existing.customerName,
+      customerId: resolvedCustomerId,
+      customerName,
       description: description !== undefined ? description : existing.description,
       reference: reference !== undefined ? reference : existing.reference,
       paymentMethod: finalPaymentMethod,

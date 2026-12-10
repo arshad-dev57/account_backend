@@ -1,8 +1,8 @@
 'use strict';
 
 /**
- * ERPNext Manufacturing DocTypes → Bisonstechs Prisma models.
- * Field `n` = Prisma column; `l` = ERPNext desk label.
+ * Manufacturing document registry → Prisma models.
+ * Field `n` = Prisma column; `l` = form label.
  *
  * Naming:
  *   Work Order  = ManufacturingProductionOrder
@@ -15,23 +15,67 @@ const DRAFT_ACTIVE = [
   { key: 'obsolete', label: 'Mark Obsolete', from: ['Active'], to: 'Obsolete', action: 'edit' }
 ];
 
+// Work Order lifecycle — wired to manufacturingController release/start/complete/cancel.
 const WORK_ORDER_FLOW = [
-  { key: 'submit', label: 'Submit', from: ['Draft'], to: 'Not Started', action: 'edit' },
-  { key: 'start', label: 'Start', from: ['Not Started', 'Draft', 'Planned', 'Released'], to: 'In Process', action: 'edit' },
-  { key: 'complete', label: 'Complete', from: ['In Process', 'In Progress', 'Released'], to: 'Completed', action: 'edit' },
-  { key: 'stop', label: 'Stop', from: ['In Process', 'In Progress'], to: 'Stopped', action: 'edit' },
-  { key: 'cancel', label: 'Cancel', from: ['Draft', 'Not Started', 'Planned', 'Released', 'In Process', 'In Progress', 'Stopped', 'Paused'], to: 'Cancelled', action: 'edit' }
+  { key: 'release', label: 'Release', from: ['Draft', 'Planned'], to: 'Released', action: 'approve' },
+  { key: 'start', label: 'Start', from: ['Released'], to: 'In Progress', action: 'approve' },
+  {
+    key: 'complete',
+    label: 'Complete & Receive FG',
+    from: ['In Progress', 'Released', 'Paused', 'Completed'],
+    to: 'Completed',
+    action: 'approve'
+  },
+  { key: 'pause', label: 'Pause', from: ['In Progress'], to: 'Paused', action: 'edit' },
+  { key: 'resume', label: 'Resume', from: ['Paused'], to: 'In Progress', action: 'edit' },
+  {
+    key: 'close',
+    label: 'Close',
+    from: ['Completed'],
+    to: 'Closed',
+    action: 'approve'
+  },
+  {
+    key: 'cancel',
+    label: 'Cancel',
+    from: ['Draft', 'Planned', 'Released', 'In Progress', 'Paused'],
+    to: 'Cancelled',
+    action: 'edit'
+  }
+];
+
+const WORK_ORDER_BUTTONS = [
+  {
+    key: 'issue-materials',
+    label: 'Issue Materials',
+    from: ['Released', 'In Progress', 'Paused']
+  }
 ];
 
 const JOB_CARD_FLOW = [
-  { key: 'start', label: 'Start Job', from: ['Open', 'Material Transferred', 'To Manufacture'], to: 'Work In Progress', action: 'edit' },
+  {
+    key: 'start',
+    label: 'Start Job',
+    from: ['Pending', 'Open', 'Material Transferred', 'To Manufacture'],
+    to: 'Work In Progress',
+    action: 'edit'
+  },
   { key: 'complete', label: 'Complete', from: ['Work In Progress', 'On Hold'], to: 'Completed', action: 'edit' },
   { key: 'hold', label: 'Pause', from: ['Work In Progress'], to: 'On Hold', action: 'edit' },
   { key: 'resume', label: 'Resume', from: ['On Hold'], to: 'Work In Progress', action: 'edit' },
   {
     key: 'cancel',
     label: 'Cancel',
-    from: ['Open', 'Work In Progress', 'On Hold', 'Partially Transferred', 'Material Transferred', 'To Manufacture', 'Submitted'],
+    from: [
+      'Pending',
+      'Open',
+      'Work In Progress',
+      'On Hold',
+      'Partially Transferred',
+      'Material Transferred',
+      'To Manufacture',
+      'Submitted'
+    ],
     to: 'Cancelled',
     action: 'edit'
   }
@@ -46,6 +90,7 @@ const registry = {
     titleField: 'bomNumber',
     numberField: 'bomNumber',
     numberPrefix: 'BOM',
+    numberDocumentType: 'mfg-bom',
     unique: ['bomNumber'],
     statuses: ['Draft', 'Active', 'Obsolete'],
     actions: DRAFT_ACTIVE,
@@ -75,9 +120,9 @@ const registry = {
       }
     },
     // Exact live ERPNext BOM form (desk/manufacturing/bom) field order + labels
+    // Company is NOT on the form — create() always sets companyId from the active session.
     fields: [
       // ── Production Item ──────────────────────────────────────────────
-      { tab: 'Production Item', n: 'companyId', l: 'Company', t: 'company', r: true },
       { tab: 'Production Item', n: 'productId', l: 'Item to Manufacture', t: 'link', o: 'product', r: true },
       {
         tab: 'Production Item',
@@ -356,6 +401,7 @@ const registry = {
     titleField: 'routingNumber',
     numberField: 'routingNumber',
     numberPrefix: 'RT',
+    numberDocumentType: 'mfg-routing',
     unique: ['routingNumber'],
     statuses: ['Draft', 'Active', 'Obsolete'],
     actions: DRAFT_ACTIVE,
@@ -380,11 +426,25 @@ const registry = {
       }
     },
     fields: [
-      { n: 'routingNumber', l: 'Routing Name', t: 'data', ro: true },
+      {
+        n: 'routingNumber',
+        l: 'Routing Name',
+        t: 'data',
+        ro: true,
+        when: [{ field: 'routingNumber', truthy: true }]
+      },
       { n: 'productId', l: 'Item', t: 'link', o: 'product', r: true },
-      { n: 'productName', l: 'Item Name', t: 'data', ro: true },
+      // Server fills productName from productId
+      {
+        n: 'productName',
+        l: 'Item Name',
+        t: 'data',
+        ro: true,
+        hidden: true,
+        fetchFrom: 'productId.name'
+      },
       { n: 'version', l: 'Version', t: 'data', d: '1.0' },
-      { n: 'status', l: 'Disabled', t: 'select', o: ['Draft', 'Active', 'Obsolete'], d: 'Draft' },
+      { n: 'status', l: 'Status', t: 'select', o: ['Draft', 'Active', 'Obsolete'], d: 'Draft' },
       { n: 'description', l: 'Description', t: 'longText' },
       {
         s: 'Operations',
@@ -400,8 +460,22 @@ const registry = {
           { n: 'estimatedCost', l: 'Operating Cost', t: 'currency', d: 0 }
         ]
       },
-      { n: 'totalEstimatedTime', l: 'Total Time', t: 'float', d: 0, ro: true },
-      { n: 'totalEstimatedCost', l: 'Total Cost', t: 'currency', d: 0, ro: true },
+      {
+        n: 'totalEstimatedTime',
+        l: 'Total Time',
+        t: 'float',
+        d: 0,
+        ro: true,
+        when: [{ field: 'routingNumber', truthy: true }]
+      },
+      {
+        n: 'totalEstimatedCost',
+        l: 'Total Cost',
+        t: 'currency',
+        d: 0,
+        ro: true,
+        when: [{ field: 'routingNumber', truthy: true }]
+      },
       { n: 'notes', l: 'Notes', t: 'longText' }
     ]
   },
@@ -433,6 +507,7 @@ const registry = {
     titleField: 'name',
     numberField: 'workCenterCode',
     numberPrefix: 'WS',
+    numberDocumentType: 'mfg-workstation',
     unique: ['workCenterCode'],
     columns: ['workCenterCode', 'name', 'workstationTypeId', 'status', 'costPerHour'],
     search: ['workCenterCode', 'name'],
@@ -440,7 +515,7 @@ const registry = {
       { n: 'workCenterCode', l: 'ID', t: 'data', ro: true },
       { n: 'name', l: 'Workstation Name', t: 'data', r: true },
       { n: 'workstationTypeId', l: 'Workstation Type', t: 'link', o: 'workstation-type' },
-      { n: 'department', l: 'Plant Floor / Department', t: 'data' },
+      { n: 'department', l: 'Department', t: 'data' },
       { n: 'status', l: 'Status', t: 'select', o: ['Active', 'Inactive', 'Maintenance', 'Off'], d: 'Active' },
       { n: 'capacity', l: 'Production Capacity', t: 'float', d: 0 },
       { n: 'efficiency', l: 'Efficiency %', t: 'float', d: 100 },
@@ -476,33 +551,140 @@ const registry = {
     workspace: 'manufacturing',
     titleField: 'orderNumber',
     numberField: 'orderNumber',
-    numberPrefix: 'MFG-WO',
-    statuses: ['Draft', 'Not Started', 'In Process', 'Completed', 'Stopped', 'Cancelled', 'Planned', 'Released', 'In Progress', 'Paused', 'Closed'],
+    numberPrefix: 'MFGWO',
+    numberDocumentType: 'mfg-work-order',
+    statuses: [
+      'Draft',
+      'Planned',
+      'Released',
+      'In Progress',
+      'Paused',
+      'Completed',
+      'Closed',
+      'Cancelled'
+    ],
     actions: WORK_ORDER_FLOW,
+    buttons: WORK_ORDER_BUTTONS,
     columns: ['orderNumber', 'productName', 'plannedQuantity', 'producedQuantity', 'status', 'startDate'],
     search: ['orderNumber', 'productName'],
     fields: [
-      { n: 'orderNumber', l: 'Work Order', t: 'data', ro: true },
+      {
+        n: 'orderNumber',
+        l: 'Work Order',
+        t: 'data',
+        ro: true,
+        hint: 'Number is generated automatically when you save (MFG-WO-#####)',
+        // Shown after save only — auto-generated on create
+        when: [{ field: 'orderNumber', truthy: true }]
+      },
       {
         n: 'status',
         l: 'Status',
         t: 'select',
-        o: ['Draft', 'Not Started', 'In Process', 'Completed', 'Stopped', 'Cancelled', 'Planned', 'Released', 'In Progress', 'Paused', 'Closed'],
+        o: [
+          'Draft',
+          'Planned',
+          'Released',
+          'In Progress',
+          'Paused',
+          'Completed',
+          'Closed',
+          'Cancelled'
+        ],
         d: 'Draft',
         ro: true
       },
-      { n: 'productId', l: 'Item To Manufacture', t: 'link', o: 'product', r: true },
-      { n: 'productName', l: 'Item Name', t: 'data', ro: true },
-      { n: 'bomId', l: 'BOM No', t: 'link', o: 'bom', r: true },
-      { n: 'routingId', l: 'Routing', t: 'link', o: 'routing' },
+      {
+        n: 'productId',
+        l: 'Item To Manufacture',
+        t: 'link',
+        o: 'product',
+        r: true,
+        linkQuery: { hasBom: 'true' },
+        hint: 'Only items with an Active/Draft BOM are listed'
+      },
+      // Server fills productName from productId — not shown on the form
+      {
+        n: 'productName',
+        l: 'Item Name',
+        t: 'data',
+        ro: true,
+        hidden: true,
+        fetchFrom: 'productId.name'
+      },
+      {
+        n: 'bomId',
+        l: 'BOM No',
+        t: 'link',
+        o: 'bom',
+        r: true,
+        hint: 'Shows Active/Draft BOMs for the selected item'
+      },
+      {
+        n: 'routingId',
+        l: 'Routing',
+        t: 'link',
+        o: 'routing',
+        hint: 'How the item is produced — filtered to the selected item'
+      },
       { n: 'plannedQuantity', l: 'Qty To Manufacture', t: 'float', r: true, d: 1 },
-      { n: 'producedQuantity', l: 'Manufactured Qty', t: 'float', d: 0, ro: true },
-      { n: 'scrapQuantity', l: 'Process Loss Qty', t: 'float', d: 0, ro: true },
+      {
+        n: 'producedQuantity',
+        l: 'Manufactured Qty',
+        t: 'float',
+        d: 0,
+        ro: true,
+        when: [{ field: 'orderNumber', truthy: true }]
+      },
+      {
+        n: 'scrapQuantity',
+        l: 'Process Loss Qty',
+        t: 'float',
+        d: 0,
+        ro: true,
+        when: [{ field: 'orderNumber', truthy: true }]
+      },
       { n: 'remainingQuantity', l: 'Qty', t: 'float', d: 0, hidden: true },
+      {
+        s: 'Warehouses',
+        n: 'sourceWarehouseId',
+        l: 'Source Warehouse',
+        t: 'link',
+        o: 'warehouse',
+        r: true,
+        hint: 'Raw materials are reserved and issued from here'
+      },
+      {
+        n: 'wipWarehouseId',
+        l: 'WIP Warehouse',
+        t: 'link',
+        o: 'warehouse',
+        hint: 'Optional — work-in-progress holding location'
+      },
+      {
+        n: 'finishedGoodsWarehouseId',
+        l: 'FG Warehouse',
+        t: 'link',
+        o: 'warehouse',
+        r: true,
+        hint: 'Finished goods are received here on Complete'
+      },
       { s: 'Time', n: 'startDate', l: 'Planned Start Date', t: 'datetime', r: true },
       { n: 'dueDate', l: 'Planned End Date', t: 'datetime', r: true },
-      { n: 'actualStartDate', l: 'Actual Start Date', t: 'datetime', ro: true },
-      { n: 'actualEndDate', l: 'Actual End Date', t: 'datetime', ro: true },
+      {
+        n: 'actualStartDate',
+        l: 'Actual Start Date',
+        t: 'datetime',
+        ro: true,
+        when: [{ field: 'actualStartDate', truthy: true }]
+      },
+      {
+        n: 'actualEndDate',
+        l: 'Actual End Date',
+        t: 'datetime',
+        ro: true,
+        when: [{ field: 'actualEndDate', truthy: true }]
+      },
       { n: 'priority', l: 'Priority', t: 'select', o: ['Low', 'Normal', 'High', 'Urgent'], d: 'Normal' },
       { n: 'notes', l: 'Project / Notes', t: 'longText' },
       { n: 'description', l: 'Description', t: 'longText' }
@@ -515,8 +697,10 @@ const registry = {
     workspace: 'manufacturing',
     titleField: 'workOrderNumber',
     numberField: 'workOrderNumber',
-    numberPrefix: 'PO-JOB',
+    numberPrefix: 'JC',
+    numberDocumentType: 'mfg-job-card',
     statuses: [
+      'Pending',
       'Open',
       'Work In Progress',
       'Partially Transferred',
@@ -531,50 +715,96 @@ const registry = {
     columns: ['workOrderNumber', 'productionOrderId', 'operationName', 'workCenterId', 'plannedQuantity', 'status'],
     search: ['workOrderNumber', 'operationName', 'productionItem', 'itemName'],
     // Exact live ERPNext Job Card form (desk/manufacturing/job-card)
+    // Company is session-scoped (set on create) — not shown on the form.
     fields: [
       // ── Details (default tab) ───────────────────────────────────────
-      { n: 'productionOrderId', l: 'Work Order', t: 'link', o: 'work-order', r: true },
-      { n: 'operationName', l: 'Operation', t: 'link', o: 'operation', r: true },
-      { n: 'plannedQuantity', l: 'Qty to Manufacture', t: 'float', d: 0 },
-      { n: 'workCenterId', l: 'Workstation', t: 'link', o: 'workstation', r: true },
-      { n: 'stockUom', l: 'Stock UOM', t: 'data', ro: true },
       {
+        n: 'workOrderNumber',
+        l: 'Job Card',
+        t: 'data',
+        ro: true,
+        when: [{ field: 'workOrderNumber', truthy: true }]
+      },
+      { n: 'productionOrderId', l: 'Work Order', t: 'link', o: 'work-order', r: true },
+      // Routing ops store free-text names (not Operation master ids)
+      { n: 'operationName', l: 'Operation', t: 'data', r: true },
+      {
+        n: 'plannedQuantity',
+        l: 'Qty to Manufacture',
+        t: 'float',
+        d: 0,
+        fetchFrom: 'productionOrderId.plannedQuantity'
+      },
+      { n: 'workCenterId', l: 'Workstation', t: 'link', o: 'workstation', r: true },
+      {
+        n: 'stockUom',
+        l: 'Stock UOM',
+        t: 'data',
+        ro: true,
+        fetchFrom: 'finishedGood.stockUnitName',
+        when: [{ field: 'productionOrderId', truthy: true }]
+      },
+      {
+        n: 'finishedGood',
+        l: 'Item to Manufacture',
+        t: 'link',
+        o: 'product',
+        ro: true,
+        fetchFrom: 'productionOrderId.productId',
+        hint: 'Filled from the selected Work Order',
+        when: [{ field: 'productionOrderId', truthy: true }]
+      },
+      // Redundant with finishedGood / Work Order — kept for API only
+      {
+        n: 'itemName',
+        l: 'Item Name',
+        t: 'data',
+        ro: true,
+        hidden: true,
+        fetchFrom: 'productionOrderId.productName'
+      },
+      {
+        n: 'bomNo',
+        l: 'BOM No',
+        t: 'link',
+        o: 'bom',
+        ro: true,
+        fetchFrom: 'productionOrderId.bomId',
+        hint: 'Filled from the selected Work Order',
+        when: [{ field: 'productionOrderId', truthy: true }]
+      },
+      // Duplicate of bomNo — not shown
+      {
+        n: 'semiFgBom',
+        l: 'Manufacturing BOM',
+        t: 'link',
+        o: 'bom',
+        ro: true,
+        hidden: true,
+        fetchFrom: 'productionOrderId.bomId'
+      },
+      { n: 'employeeId', l: 'Employee', t: 'link', o: 'employee' },
+      { n: 'postingDate', l: 'Posting Date', t: 'date', d: 'today' },
+
+      {
+        s: 'References',
         n: 'productionItem',
         l: 'Final Product',
         t: 'link',
         o: 'product',
         ro: true,
-        when: [{ field: 'finishedGood', truthy: false }]
+        hidden: true,
+        fetchFrom: 'productionOrderId.productId'
       },
-      {
-        n: 'bomNo',
-        l: 'Final BOM',
-        t: 'link',
-        o: 'bom',
-        ro: true,
-        when: [{ field: 'finishedGood', truthy: false }]
-      },
-      { n: 'employeeId', l: 'Employee', t: 'link', o: 'employee', ro: true },
-      { n: 'companyId', l: 'Company', t: 'company', r: true },
+      // naming series stays system-default; no need on the create form
       {
         n: 'namingSeries',
         l: 'Naming Series',
         t: 'select',
         o: ['PO-JOB.#####'],
         d: 'PO-JOB.#####',
-        r: true
+        hidden: true
       },
-      { n: 'postingDate', l: 'Posting Date', t: 'date', d: 'today' },
-
-      {
-        s: 'Semi Finished Good / Finished Good',
-        n: 'finishedGood',
-        l: 'Item to Manufacture',
-        t: 'link',
-        o: 'product',
-        ro: true
-      },
-      { n: 'semiFgBom', l: 'Manufacturing BOM', t: 'link', o: 'bom', ro: true },
 
       {
         s: 'Warehouse',
@@ -583,7 +813,7 @@ const registry = {
         t: 'link',
         o: 'workstation-type'
       },
-      { n: 'sourceWarehouse', l: 'Source Warehouse', t: 'data' },
+      { n: 'sourceWarehouse', l: 'Source Warehouse', t: 'link', o: 'warehouse' },
       {
         n: 'skipMaterialTransfer',
         l: 'Skip Material Transfer to WIP',
@@ -601,15 +831,23 @@ const registry = {
           { field: 'skipMaterialTransfer', equals: true }
         ]
       },
-      { n: 'wipWarehouse', l: 'WIP Warehouse', t: 'data' },
+      { n: 'wipWarehouse', l: 'WIP Warehouse', t: 'link', o: 'warehouse' },
       {
         n: 'targetWarehouse',
         l: 'Target Warehouse',
-        t: 'data',
+        t: 'link',
+        o: 'warehouse',
         when: [{ field: 'trackSemiFinishedGoods', equals: true }]
       },
 
-      { s: 'Progress', n: 'pendingQty', l: 'Pending qty', t: 'float', d: 0 },
+      {
+        s: 'Progress',
+        n: 'pendingQty',
+        l: 'Pending qty',
+        t: 'float',
+        d: 0,
+        when: [{ field: 'workOrderNumber', truthy: true }]
+      },
       {
         n: 'scrapQuantity',
         l: 'Process Loss qty',
@@ -624,7 +862,10 @@ const registry = {
         t: 'float',
         d: 0,
         ro: true,
-        when: [{ field: 'isSubcontracted', equals: false }]
+        when: [
+          { field: 'workOrderNumber', truthy: true },
+          { field: 'isSubcontracted', equals: false }
+        ]
       },
       {
         n: 'manufacturedQty',
@@ -632,7 +873,7 @@ const registry = {
         t: 'float',
         d: 0,
         ro: true,
-        when: [{ field: 'finishedGood', truthy: true }]
+        when: [{ field: 'workOrderNumber', truthy: true }]
       },
       {
         n: 'transferredQty',
@@ -706,10 +947,26 @@ const registry = {
         n: 'startTime',
         l: 'Actual Start Date',
         t: 'datetime',
-        ro: true
+        ro: true,
+        when: [{ field: 'startTime', truthy: true }]
       },
-      { tab: 'Time logs', n: 'totalTimeInMins', l: 'Total Time in Mins', t: 'float', d: 0, ro: true },
-      { tab: 'Time logs', n: 'endTime', l: 'Actual End Date', t: 'datetime', ro: true },
+      {
+        tab: 'Time logs',
+        n: 'totalTimeInMins',
+        l: 'Total Time in Mins',
+        t: 'float',
+        d: 0,
+        ro: true,
+        when: [{ field: 'totalTimeInMins', truthy: true }]
+      },
+      {
+        tab: 'Time logs',
+        n: 'endTime',
+        l: 'Actual End Date',
+        t: 'datetime',
+        ro: true,
+        when: [{ field: 'endTime', truthy: true }]
+      },
       {
         tab: 'Time logs',
         n: 'timeLogs',
@@ -796,7 +1053,6 @@ const registry = {
       },
 
       // ── More Info ───────────────────────────────────────────────────
-      { tab: 'More Info', n: 'itemName', l: 'Item Name', t: 'data', ro: true },
       {
         tab: 'More Info',
         n: 'requestedQty',
@@ -851,9 +1107,11 @@ const registry = {
     doctype: 'Production Plan',
     workspace: 'manufacturing',
     section: 'Material Planning',
+    available: false,
     titleField: 'name',
     numberField: 'name',
-    numberPrefix: 'MFG-PP',
+    numberPrefix: 'MFGPP',
+    numberDocumentType: 'mfg-production-plan',
     statuses: ['Draft', 'Submitted', 'Not Started', 'In Process', 'Completed', 'Closed', 'Cancelled', 'Material Requested'],
     actions: [
       { key: 'submit', label: 'Submit', from: ['Draft'], to: 'Submitted', action: 'edit' },
@@ -1099,9 +1357,11 @@ const registry = {
     doctype: 'Master Production Schedule',
     workspace: 'manufacturing',
     section: 'Material Planning',
+    available: false,
     titleField: 'mpsNumber',
     numberField: 'mpsNumber',
     numberPrefix: 'MPS',
+    numberDocumentType: 'mfg-mps',
     columns: ['mpsNumber', 'productName', 'week', 'year', 'plannedQuantity', 'status'],
     search: ['mpsNumber', 'productName'],
     fields: [
@@ -1126,6 +1386,7 @@ const registry = {
     titleField: 'name',
     numberField: 'name',
     numberPrefix: 'DT',
+    numberDocumentType: 'mfg-downtime',
     columns: ['name', 'workstationId', 'fromTime', 'toTime', 'stopReason'],
     search: ['name', 'stopReason'],
     fields: [
@@ -1144,6 +1405,7 @@ const registry = {
     doctype: 'Plant Floor',
     workspace: 'manufacturing',
     section: 'Setup',
+    available: false,
     titleField: 'name',
     unique: ['name'],
     columns: ['name', 'warehouse', 'disabled'],
@@ -1206,9 +1468,11 @@ const registry = {
     model: 'manufacturingStockEntry',
     doctype: 'Stock Entry',
     workspace: 'manufacturing',
+    available: false,
     titleField: 'name',
     numberField: 'name',
-    numberPrefix: 'MAT-STE',
+    numberPrefix: 'MATSTE',
+    numberDocumentType: 'mfg-stock-entry',
     statuses: ['Draft', 'Submitted', 'Cancelled'],
     actions: [
       { key: 'submit', label: 'Submit', from: ['Draft'], to: 'Submitted', action: 'edit' },
@@ -1262,9 +1526,11 @@ const registry = {
     doctype: 'Item Lead Time',
     workspace: 'manufacturing',
     section: 'Material Planning',
+    available: false,
     titleField: 'name',
     numberField: 'name',
     numberPrefix: 'ILT',
+    numberDocumentType: 'mfg-item-listing',
     columns: ['name', 'itemName', 'leadTimeDays', 'safetyStockDays'],
     search: ['name', 'itemName'],
     fields: [
@@ -1282,9 +1548,11 @@ const registry = {
     doctype: 'Sales Forecast',
     workspace: 'manufacturing',
     section: 'Material Planning',
+    available: false,
     titleField: 'name',
     numberField: 'name',
     numberPrefix: 'SF',
+    numberDocumentType: 'mfg-shop-floor',
     statuses: ['Draft', 'Submitted', 'Cancelled'],
     actions: [
       { key: 'submit', label: 'Submit', from: ['Draft'], to: 'Submitted', action: 'edit' },
@@ -1318,9 +1586,11 @@ const registry = {
     doctype: 'BOM Creator',
     workspace: 'manufacturing',
     section: 'Tools',
+    available: false,
     titleField: 'name',
     numberField: 'name',
-    numberPrefix: 'BOM-C',
+    numberPrefix: 'BOMC',
+    numberDocumentType: 'mfg-bom-creator',
     statuses: ['Draft', 'Submitted', 'Completed', 'Cancelled'],
     actions: [
       { key: 'submit', label: 'Submit', from: ['Draft'], to: 'Submitted', action: 'edit' },
@@ -1369,9 +1639,11 @@ const registry = {
     doctype: 'BOM Update Tool',
     workspace: 'manufacturing',
     section: 'Tools',
+    available: false,
     titleField: 'name',
     numberField: 'name',
-    numberPrefix: 'BOM-UT',
+    numberPrefix: 'BOMUT',
+    numberDocumentType: 'mfg-bom-update-tool',
     statuses: ['Draft', 'Completed'],
     actions: [{ key: 'complete', label: 'Update', from: ['Draft'], to: 'Completed', action: 'edit' }],
     columns: ['name', 'currentBomId', 'newBomId', 'replaceBom', 'status'],

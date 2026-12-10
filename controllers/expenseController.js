@@ -408,6 +408,7 @@ const createExpense = async (req, res) => {
       expenseType,
       expenseAccountId,
       vendorId,
+      vendorName: vendorNameInput,
       items,
       amount,
       taxRate,
@@ -498,11 +499,13 @@ const createExpense = async (req, res) => {
     console.log(`🔍 bankAccountId from request: ${bankAccountId} (type: ${typeof bankAccountId})`);
     console.log(`🔍 cleanBankAccountId: "${cleanBankAccountId}"`);
 
-    let vendorName = '';
-    if (vendorId) {
+    // Party is optional — standalone payment voucher (not purchase-invoice linked)
+    const resolvedVendorId = vendorId ? String(vendorId) : null;
+    let vendorName = String(vendorNameInput || '').trim();
+    if (resolvedVendorId) {
       const vendor = await prisma.supplier.findFirst({
         where: {
-          id: vendorId,
+          id: resolvedVendorId,
           companyId: companyId}
       });
       if (vendor) {
@@ -583,7 +586,7 @@ const createExpense = async (req, res) => {
       date: formattedDate,
       expenseType,
       expenseAccountId: expenseAccount.id,
-      vendorId: vendorId || null,
+      vendorId: resolvedVendorId,
       vendorName,
       items: finalItems,
       amount: finalAmount,
@@ -1046,6 +1049,7 @@ const updateExpense = async (req, res) => {
       expenseType,
       expenseAccountId,
       vendorId,
+      vendorName: vendorNameInput,
       items,
       amount,
       taxRate,
@@ -1055,16 +1059,23 @@ const updateExpense = async (req, res) => {
       bankAccountId
     } = req.body;
 
-    let vendorName = existing.vendorName;
-    if (vendorId) {
-      const vendor = await prisma.supplier.findFirst({
-        where: {
-          id: vendorId,
-          companyId: companyId}
-      });
-      if (vendor) {
-        vendorName = vendor.name;
+    let resolvedVendorId =
+      vendorId !== undefined ? (vendorId ? String(vendorId) : null) : existing.vendorId;
+    let vendorName = existing.vendorName || '';
+    if (vendorId !== undefined) {
+      vendorName = String(vendorNameInput || '').trim();
+      if (resolvedVendorId) {
+        const vendor = await prisma.supplier.findFirst({
+          where: {
+            id: resolvedVendorId,
+            companyId: companyId}
+        });
+        if (vendor) {
+          vendorName = vendor.name;
+        }
       }
+    } else if (vendorNameInput !== undefined) {
+      vendorName = String(vendorNameInput || '').trim();
     }
 
     let cleanBankAccountId = null;
@@ -1127,8 +1138,8 @@ const updateExpense = async (req, res) => {
       date: date || existing.date,
       expenseType: expenseType || existing.expenseType,
       expenseAccountId: nextExpenseAccountId,
-      vendorId: vendorId !== undefined ? vendorId : existing.vendorId,
-      vendorName: vendorName || existing.vendorName,
+      vendorId: resolvedVendorId,
+      vendorName,
       description: description !== undefined ? description : existing.description,
       reference: reference !== undefined ? reference : existing.reference,
       paymentMethod: finalPaymentMethod,

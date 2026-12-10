@@ -42,19 +42,33 @@ function searchOr(fields, search) {
   return { OR: fields.map((field) => ({ [field]: { contains: q, mode: 'insensitive' } })) };
 }
 
-async function nextNumber(delegate, field, prefix, companyId) {
-  const tag = String(companyId || '').replace(/-/g, '').slice(0, 6).toUpperCase() || 'CO';
-  const stem = `${prefix}-${tag}-`;
-  const count = await delegate.count({ where: { companyId } });
-  for (let attempt = 0; attempt < 50; attempt += 1) {
-    const candidate = `${stem}${String(count + 1 + attempt).padStart(4, '0')}`;
-    const exists = await delegate.findFirst({
-      where: { [field]: candidate },
-      select: { id: true }
+const {
+  allocateManufacturingNumber
+} = require('../services/documentNumberingService');
+
+async function nextNumber(delegate, field, prefix, companyId, opts = {}) {
+  try {
+    return await allocateManufacturingNumber(companyId, {
+      resource: opts.resource,
+      documentType: opts.documentType,
+      prefix,
+      tx: opts.tx,
+      manualNumber: opts.manualNumber
     });
-    if (!exists) return candidate;
+  } catch (err) {
+    const tag = String(companyId || '').replace(/-/g, '').slice(0, 6).toUpperCase() || 'CO';
+    const stem = `${prefix}-${tag}-`;
+    const count = await delegate.count({ where: { companyId } });
+    for (let attempt = 0; attempt < 50; attempt += 1) {
+      const candidate = `${stem}${String(count + 1 + attempt).padStart(4, '0')}`;
+      const exists = await delegate.findFirst({
+        where: { [field]: candidate },
+        select: { id: true }
+      });
+      if (!exists) return candidate;
+    }
+    return `${stem}${Date.now().toString().slice(-8)}`;
   }
-  return `${stem}${Date.now().toString().slice(-8)}`;
 }
 
 async function findProduct(companyId, productId) {
@@ -1371,6 +1385,10 @@ const releaseOrder = wrap(async (req, res) => {
       }
     }
     if (order.routing?.operations?.length && order.workOrders.length === 0) {
+      const fgProduct = await tx.product.findFirst({
+        where: { id: order.productId },
+        select: { id: true, name: true, stockUnitName: true }
+      });
       for (const op of order.routing.operations) {
         await tx.manufacturingWorkOrder.create({
           data: {
@@ -1381,7 +1399,19 @@ const releaseOrder = wrap(async (req, res) => {
             workCenterId: op.workCenterId,
             machineId: op.machineId,
             plannedQuantity: order.plannedQuantity,
+            completedQuantity: 0,
+            pendingQty: order.plannedQuantity,
             status: 'Pending',
+            postingDate: new Date(),
+            finishedGood: order.productId,
+            productionItem: order.productId,
+            itemName: order.productName || fgProduct?.name || null,
+            bomNo: order.bomId || null,
+            semiFgBom: order.bomId || null,
+            stockUom: fgProduct?.stockUnitName || 'Nos',
+            sourceWarehouse: order.sourceWarehouseId || null,
+            wipWarehouse: order.wipWarehouseId || order.sourceWarehouseId || null,
+            targetWarehouse: order.finishedGoodsWarehouseId || order.sourceWarehouseId || null,
             createdBy: userId,
             companyId
           }
@@ -1803,7 +1833,34 @@ const workOrderAction = (action) =>
       if (status === 'Completed' && parent.status !== 'Completed') {
         patch.actualEndDate = parent.actualEndDate || new Date();
       }
+      // When shop-floor ops finish the order, also receive FG into warehouse
+      // (otherwise status becomes Completed with inventoryPosted=false).
+      const fgQty = Number(rolled.producedQuantity || 0) - Number(parent.producedQuantity || 0);
+      const shouldReceiveFg =
+        status === 'Completed' &&
+        !parent.inventoryPosted &&
+        fgQty > 0 &&
+        Boolean(parent.finishedGoodsWarehouseId || parent.locationId);
+      if (shouldReceiveFg) {
+        patch.inventoryPosted = true;
+        patch.finishedGoodsWarehouseId =
+          parent.finishedGoodsWarehouseId || parent.locationId;
+      }
       await prisma.$transaction(async (tx) => {
+        if (shouldReceiveFg) {
+          await workflow.postStockIn(tx, {
+            companyId: req.mfg.companyId,
+            productId: parent.productId,
+            locationId: parent.finishedGoodsWarehouseId || parent.locationId,
+            qty: fgQty,
+            productName: parent.productName
+          });
+          await workflow.releaseRemainingReservations(tx, parent, req.mfg.companyId);
+          await tx.manufacturingWIP.updateMany({
+            where: { productionOrderId: parent.id, status: 'InProgress' },
+            data: { status: 'Completed', updatedBy: req.mfg.userId }
+          });
+        }
         await tx.manufacturingProductionOrder.update({
           where: { id: updated.productionOrderId },
           data: patch
@@ -2109,12 +2166,51 @@ const dashboard = wrap(async (req, res) => {
   const startOfDay = new Date(now);
   startOfDay.setHours(0, 0, 0, 0);
   const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
+  const daysAgo14 = new Date(now);
+  daysAgo14.setDate(daysAgo14.getDate() - 13);
+  daysAgo14.setHours(0, 0, 0, 0);
+  const monthsAgo11 = new Date(now.getFullYear(), now.getMonth() - 11, 1);
 
-  const [orders, todayOrders, monthOrders, scraps, reworks, inspections, machines, shortages] = await Promise.all([
+  const [
+    orders,
+    chartOrders,
+    todayOrders,
+    monthOrders,
+    scraps,
+    reworks,
+    inspections,
+    machines,
+    shortages,
+    boms,
+    jobCards,
+    materialIssues
+  ] = await Promise.all([
     prisma.manufacturingProductionOrder.findMany({
       where,
       orderBy: { createdAt: 'desc' },
       take: 20
+    }),
+    prisma.manufacturingProductionOrder.findMany({
+      where: {
+        ...where,
+        OR: [{ createdAt: { gte: monthsAgo11 } }, { startDate: { gte: monthsAgo11 } }]
+      },
+      select: {
+        id: true,
+        productId: true,
+        productName: true,
+        plannedQuantity: true,
+        producedQuantity: true,
+        remainingQuantity: true,
+        status: true,
+        startDate: true,
+        dueDate: true,
+        createdAt: true,
+        actualEndDate: true,
+        locationId: true,
+        location: { select: { id: true, name: true } }
+      },
+      take: 2000
     }),
     prisma.manufacturingProductionOrder.aggregate({
       where: { ...where, actualEndDate: { gte: startOfDay } },
@@ -2132,18 +2228,203 @@ const dashboard = wrap(async (req, res) => {
       _count: { _all: true }
     }),
     prisma.manufacturingMachine.findMany({ where: { companyId } }),
-    prisma.manufacturingMaterialReservation.aggregate({
+    prisma.manufacturingMaterialReservation.findMany({
       where: { companyId, shortageQuantity: { gt: 0 } },
-      _sum: { shortageQuantity: true },
+      select: {
+        componentId: true,
+        componentName: true,
+        shortageQuantity: true,
+        requiredQuantity: true
+      },
+      take: 200
+    }),
+    prisma.manufacturingBOM.groupBy({
+      by: ['status'],
+      where: { companyId },
       _count: { _all: true }
-    })
+    }),
+    prisma.manufacturingWorkOrder.groupBy({
+      by: ['status'],
+      where: { companyId },
+      _count: { _all: true }
+    }),
+    prisma.manufacturingMaterialIssue
+      .findMany({
+        where: { companyId, createdAt: { gte: monthsAgo11 } },
+        select: { componentName: true, issuedQuantity: true, createdAt: true },
+        take: 500
+      })
+      .catch(() => [])
   ]);
 
-  const countBy = (status) => orders.filter((o) => o.status === status).length;
+  const allOrders = chartOrders.length ? chartOrders : orders;
+  const countBy = (status) => allOrders.filter((o) => o.status === status).length;
   const inspectionCount = (result) => inspections.find((i) => i.result === result)?._count?._all || 0;
   const machineStatus = (status) => machines.filter((m) => m.currentStatus === status).length;
-  const planned = orders.reduce((s, o) => s + Number(o.plannedQuantity || 0), 0);
-  const actual = orders.reduce((s, o) => s + Number(o.producedQuantity || 0), 0);
+  const planned = allOrders.reduce((s, o) => s + Number(o.plannedQuantity || 0), 0);
+  const actual = allOrders.reduce((s, o) => s + Number(o.producedQuantity || 0), 0);
+
+  // Daily planned vs produced (last 14 days)
+  const dailyMap = new Map();
+  for (let i = 0; i < 14; i += 1) {
+    const d = new Date(daysAgo14);
+    d.setDate(daysAgo14.getDate() + i);
+    const key = d.toISOString().slice(0, 10);
+    dailyMap.set(key, {
+      label: d.toLocaleDateString('en-GB', { day: '2-digit', month: 'short' }),
+      planned: 0,
+      produced: 0,
+      actual: 0
+    });
+  }
+  for (const o of allOrders) {
+    const startKey = o.startDate ? new Date(o.startDate).toISOString().slice(0, 10) : null;
+    const endKey = o.actualEndDate
+      ? new Date(o.actualEndDate).toISOString().slice(0, 10)
+      : o.createdAt
+        ? new Date(o.createdAt).toISOString().slice(0, 10)
+        : null;
+    if (startKey && dailyMap.has(startKey)) {
+      dailyMap.get(startKey).planned += Number(o.plannedQuantity || 0);
+    }
+    if (endKey && dailyMap.has(endKey)) {
+      dailyMap.get(endKey).produced += Number(o.producedQuantity || 0);
+      dailyMap.get(endKey).actual += Number(o.producedQuantity || 0);
+    }
+  }
+  const daily = [...dailyMap.values()];
+
+  // Monthly planned vs produced (last 12 months)
+  const monthlyMap = new Map();
+  for (let i = 0; i < 12; i += 1) {
+    const d = new Date(now.getFullYear(), now.getMonth() - 11 + i, 1);
+    const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+    monthlyMap.set(key, {
+      label: d.toLocaleDateString('en-GB', { month: 'short', year: '2-digit' }),
+      planned: 0,
+      produced: 0,
+      actual: 0
+    });
+  }
+  for (const o of allOrders) {
+    const start = o.startDate || o.createdAt;
+    if (start) {
+      const d = new Date(start);
+      const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+      if (monthlyMap.has(key)) monthlyMap.get(key).planned += Number(o.plannedQuantity || 0);
+    }
+    const end = o.actualEndDate || (['Completed', 'Closed'].includes(o.status) ? o.createdAt : null);
+    if (end) {
+      const d = new Date(end);
+      const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+      if (monthlyMap.has(key)) {
+        monthlyMap.get(key).produced += Number(o.producedQuantity || 0);
+        monthlyMap.get(key).actual += Number(o.producedQuantity || 0);
+      }
+    }
+  }
+  const monthly = [...monthlyMap.values()];
+
+  // By product
+  const productMap = new Map();
+  for (const o of allOrders) {
+    const name = o.productName || 'Unknown';
+    if (!productMap.has(name)) productMap.set(name, { label: name, value: 0, planned: 0 });
+    const row = productMap.get(name);
+    row.value += Number(o.producedQuantity || 0);
+    row.planned += Number(o.plannedQuantity || 0);
+  }
+  const byProduct = [...productMap.values()]
+    .sort((a, b) => b.value - a.value)
+    .slice(0, 8)
+    .map((r) => ({ label: r.label, value: Number(r.value.toFixed(2)), planned: Number(r.planned.toFixed(2)) }));
+
+  // By branch / location
+  const branchMap = new Map();
+  for (const o of allOrders) {
+    const name = o.location?.name || (o.locationId ? 'Location' : 'Unassigned');
+    if (!branchMap.has(name)) branchMap.set(name, { label: name, value: 0 });
+    branchMap.get(name).value += Number(o.producedQuantity || 0);
+  }
+  const byBranch = [...branchMap.values()]
+    .sort((a, b) => b.value - a.value)
+    .slice(0, 8)
+    .map((r) => ({ label: r.label, value: Number(r.value.toFixed(2)) }));
+
+  // Status breakdown for WO
+  const statusOrder = [
+    'Draft',
+    'Planned',
+    'Released',
+    'In Progress',
+    'Paused',
+    'Completed',
+    'Closed',
+    'Cancelled',
+    'Not Started',
+    'In Process',
+    'Stopped'
+  ];
+  const statusMap = new Map();
+  for (const o of allOrders) {
+    const s = o.status || 'Draft';
+    statusMap.set(s, (statusMap.get(s) || 0) + 1);
+  }
+  const byStatus = [...statusMap.entries()]
+    .sort((a, b) => statusOrder.indexOf(a[0]) - statusOrder.indexOf(b[0]))
+    .map(([label, value]) => ({ label, value }));
+
+  // Material consumption from issues
+  const consumptionMap = new Map();
+  for (const row of materialIssues || []) {
+    const name = row.componentName || 'Material';
+    consumptionMap.set(
+      name,
+      (consumptionMap.get(name) || 0) + Number(row.issuedQuantity || 0)
+    );
+  }
+  const consumption = [...consumptionMap.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 8)
+    .map(([label, value]) => ({ label, value: Number(value.toFixed(2)) }));
+
+  // Shortages top list
+  const shortageMap = new Map();
+  for (const row of shortages || []) {
+    const key = row.componentId || row.componentName || 'unknown';
+    if (!shortageMap.has(key)) {
+      shortageMap.set(key, {
+        label: row.componentName || key,
+        productName: row.componentName || key,
+        shortageQty: 0,
+        value: 0
+      });
+    }
+    const entry = shortageMap.get(key);
+    entry.shortageQty += Number(row.shortageQuantity || 0);
+    entry.value += Number(row.shortageQuantity || 0);
+  }
+  const shortage = [...shortageMap.values()]
+    .sort((a, b) => b.shortageQty - a.shortageQty)
+    .slice(0, 8);
+
+  const wipQty = allOrders
+    .filter((o) => ['Released', 'In Progress', 'Paused', 'In Process'].includes(o.status))
+    .reduce((s, o) => s + Number(o.remainingQuantity || o.plannedQuantity || 0), 0);
+  const scrapQty = scraps._sum.quantity || 0;
+  const totalInsp =
+    inspectionCount('Passed') +
+    inspectionCount('Failed') +
+    inspectionCount('Rework') +
+    inspectionCount('Scrap');
+  const rejectionRate = totalInsp
+    ? Number(
+        (
+          ((inspectionCount('Failed') + inspectionCount('Scrap')) / totalInsp) *
+          100
+        ).toFixed(1)
+      )
+    : 0;
 
   return ok(res, {
     kpis: {
@@ -2151,47 +2432,80 @@ const dashboard = wrap(async (req, res) => {
       productionMonth: monthOrders._sum.producedQuantity || 0,
       plannedProduction: planned,
       actualProduction: actual,
-      pendingOrders: countBy('Draft') + countBy('Planned') + countBy('Released'),
-      inProgress: countBy('In Progress') + countBy('Released'),
+      pendingOrders:
+        countBy('Draft') + countBy('Planned') + countBy('Released') + countBy('Not Started'),
+      inProgress: countBy('In Progress') + countBy('Released') + countBy('In Process') + countBy('Paused'),
       completed: countBy('Completed') + countBy('Closed'),
-      delayed: orders.filter((o) => o.dueDate && o.dueDate < now && !['Completed', 'Closed', 'Cancelled'].includes(o.status)).length,
+      delayed: allOrders.filter(
+        (o) =>
+          o.dueDate &&
+          o.dueDate < now &&
+          !['Completed', 'Closed', 'Cancelled'].includes(o.status)
+      ).length,
       cancelled: countBy('Cancelled'),
-      materialShortage: shortages._count?._all || 0,
-      wipQty: orders.filter((o) => ['Released', 'In Progress', 'Paused'].includes(o.status)).reduce((s, o) => s + Number(o.remainingQuantity || 0), 0),
+      materialShortage: shortage.length,
+      wipQty,
       finishedGoods: actual,
-      scrap: scraps._sum.quantity || 0,
+      scrap: scrapQty,
       rework: reworks._sum.quantity || 0,
       qualityRejections: inspectionCount('Failed') + inspectionCount('Scrap'),
       machineDowntime: 0,
-      productionEfficiency: planned ? (actual / planned) * 100 : 0,
-      capacityUtilization: machines.length ? (machineStatus('Running') / machines.length) * 100 : 0,
-      yield: planned ? (actual / planned) * 100 : 0,
-      oee: planned ? (actual / planned) * 100 : 0
+      productionEfficiency: planned ? Number(((actual / planned) * 100).toFixed(1)) : 0,
+      capacityUtilization: machines.length
+        ? Number(((machineStatus('Running') / machines.length) * 100).toFixed(1))
+        : 0,
+      yield: planned ? Number(((actual / planned) * 100).toFixed(1)) : 0,
+      oee: planned ? Number(((actual / planned) * 100).toFixed(1)) : 0,
+      openWorkOrders: allOrders.filter((o) =>
+        !['Completed', 'Closed', 'Cancelled'].includes(o.status)
+      ).length,
+      activeBoms: (boms || []).find((b) => b.status === 'Active')?._count?._all || 0,
+      jobCardsOpen: (jobCards || [])
+        .filter((j) => !['Completed', 'Cancelled', 'Submitted'].includes(j.status))
+        .reduce((s, j) => s + (j._count?._all || 0), 0)
     },
     production: {
-      plannedVsActual: [{ label: 'This month', planned, actual }],
-      daily: [],
-      monthly: [],
-      byProduct: [],
-      byBranch: []
+      plannedVsActual: [
+        { label: 'All open + recent', planned: Number(planned.toFixed(2)), actual: Number(actual.toFixed(2)) },
+        {
+          label: 'This month',
+          planned: Number(
+            allOrders
+              .filter((o) => {
+                const d = o.startDate || o.createdAt;
+                return d && new Date(d) >= startOfMonth;
+              })
+              .reduce((s, o) => s + Number(o.plannedQuantity || 0), 0)
+              .toFixed(2)
+          ),
+          actual: Number(monthOrders._sum.producedQuantity || 0)
+        }
+      ],
+      daily,
+      monthly,
+      byProduct,
+      byBranch,
+      byStatus
     },
     materials: {
-      consumption: [],
-      shortage: [],
-      rawAvailability: [],
-      wip: [],
-      finishedGoods: []
+      consumption,
+      shortage,
+      rawAvailability: consumption.slice(0, 5),
+      wip: [{ label: 'WIP', value: Number(wipQty.toFixed(2)) }],
+      finishedGoods: [{ label: 'Finished', value: Number(actual.toFixed(2)) }]
     },
     quality: {
       passed: inspectionCount('Passed'),
       failed: inspectionCount('Failed'),
       rework: inspectionCount('Rework'),
       scrap: inspectionCount('Scrap'),
-      rejectionRate: 0,
-      byStatus: inspections.map((i) => ({ label: i.result, value: i._count._all }))
+      rejectionRate,
+      byStatus: inspections.map((i) => ({ label: i.result || 'Unknown', value: i._count._all }))
     },
     machines: {
-      utilization: machines.length ? (machineStatus('Running') / machines.length) * 100 : 0,
+      utilization: machines.length
+        ? Number(((machineStatus('Running') / machines.length) * 100).toFixed(1))
+        : 0,
       downtime: 0,
       machinesRunning: machineStatus('Running'),
       machinesIdle: machineStatus('Idle'),
@@ -2201,7 +2515,9 @@ const dashboard = wrap(async (req, res) => {
         value: machineStatus(label)
       }))
     },
-    productionOrders: orders.map((o) => serializeRow('production-orders', { ...o, goodQuantity: o.producedQuantity }))
+    productionOrders: orders.map((o) =>
+      serializeRow('production-orders', { ...o, goodQuantity: o.producedQuantity })
+    )
   });
 });
 

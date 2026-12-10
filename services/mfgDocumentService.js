@@ -81,30 +81,74 @@ function userIdOf(req) {
   return String(req.user?.id || req.user?._id || '');
 }
 
-async function nextNumber(delegate, field, prefix, companyId) {
-  const latest = await delegate.findFirst({
-    where: { companyId, [field]: { startsWith: `${prefix}-` } },
-    orderBy: { createdAt: 'desc' },
-    select: { [field]: true }
-  });
-  const raw = latest?.[field] || '';
-  const match = String(raw).match(/(\d+)$/);
-  const next = (match ? Number(match[1]) : 0) + 1;
-  return `${prefix}-${String(next).padStart(5, '0')}`;
+const {
+  allocateManufacturingNumber
+} = require('./documentNumberingService');
+
+async function nextNumber(delegate, field, prefix, companyId, opts = {}) {
+  // Prefer Settings → Invoice Numbers (Manufacturing series).
+  try {
+    return await allocateManufacturingNumber(companyId, {
+      resource: opts.resource,
+      documentType: opts.documentType,
+      prefix,
+      tx: opts.tx,
+      manualNumber: opts.manualNumber
+    });
+  } catch (err) {
+    // Last-resort local sequence if numbering settings are unavailable
+    const latest = await delegate.findFirst({
+      where: { companyId, [field]: { startsWith: `${prefix}-` } },
+      orderBy: { createdAt: 'desc' },
+      select: { [field]: true }
+    });
+    const raw = latest?.[field] || '';
+    const match = String(raw).match(/(\d+)$/);
+    const next = (match ? Number(match[1]) : 0) + 1;
+    return `${prefix}-${String(next).padStart(5, '0')}`;
+  }
 }
 
 const LINK_TARGETS = {
   product: {
     model: 'product',
     column: 'name',
-    extraCols: ['sku'],
+    extraCols: ['sku', 'stockUnitName'],
     compose: (row) => (row.sku ? `${row.name} (${row.sku})` : row.name)
   },
-  bom: { model: 'manufacturingBOM', column: 'bomNumber' },
-  routing: { model: 'manufacturingRouting', column: 'routingNumber' },
+  bom: {
+    model: 'manufacturingBOM',
+    column: 'bomNumber',
+    extraCols: ['productName', 'productId', 'status', 'routingId'],
+    compose: (row) => {
+      const base = row.productName ? `${row.bomNumber} · ${row.productName}` : row.bomNumber;
+      return row.status && row.status !== 'Active' ? `${base} (${row.status})` : base;
+    }
+  },
+  routing: {
+    model: 'manufacturingRouting',
+    column: 'routingNumber',
+    extraCols: ['productName', 'productId', 'status'],
+    compose: (row) => {
+      const base = row.productName ? `${row.routingNumber} · ${row.productName}` : row.routingNumber;
+      return row.status && row.status !== 'Active' ? `${base} (${row.status})` : base;
+    }
+  },
   workstation: { model: 'manufacturingWorkCenter', column: 'name', extraCols: ['workCenterCode'] },
   'workstation-type': { model: 'manufacturingWorkstationType', column: 'name' },
-  'work-order': { model: 'manufacturingProductionOrder', column: 'orderNumber' },
+  warehouse: {
+    model: 'location',
+    column: 'name',
+    extraCols: ['type', 'code'],
+    compose: (row) => (row.code ? `${row.name} (${row.code})` : row.name)
+  },
+  'work-order': {
+    model: 'manufacturingProductionOrder',
+    column: 'orderNumber',
+    extraCols: ['productName', 'productId', 'bomId', 'routingId', 'plannedQuantity', 'status'],
+    compose: (row) =>
+      row.productName ? `${row.orderNumber} · ${row.productName}` : row.orderNumber
+  },
   'job-card': { model: 'manufacturingWorkOrder', column: 'workOrderNumber' },
   operation: { model: 'manufacturingOperation', column: 'name' },
   'plant-floor': { model: 'manufacturingPlantFloor', column: 'name' },
@@ -310,6 +354,36 @@ async function validateAndBuild(def, body, companyId, currentId) {
   if (data.itemId && modelHasColumn(def.model, 'itemName')) {
     data.itemName = await resolveProductName(companyId, data.itemId);
   }
+  // Job Card: copy item / BOM / qty from the linked Work Order (ro fields are not posted)
+  if (def.model === 'manufacturingWorkOrder' && (data.productionOrderId || body?.productionOrderId)) {
+    const woId = String(data.productionOrderId || body.productionOrderId);
+    const wo = await prisma.manufacturingProductionOrder.findFirst({
+      where: { id: woId, companyId },
+      select: {
+        productId: true,
+        productName: true,
+        bomId: true,
+        plannedQuantity: true
+      }
+    });
+    if (wo) {
+      if (!data.finishedGood) data.finishedGood = wo.productId;
+      if (!data.productionItem) data.productionItem = wo.productId;
+      if (!data.itemName) data.itemName = wo.productName;
+      if (!data.bomNo && wo.bomId) data.bomNo = wo.bomId;
+      if (!data.semiFgBom && wo.bomId) data.semiFgBom = wo.bomId;
+      if (data.plannedQuantity === undefined || data.plannedQuantity === null || Number(data.plannedQuantity) === 0) {
+        data.plannedQuantity = wo.plannedQuantity;
+      }
+      if (!data.stockUom && wo.productId) {
+        const product = await prisma.product.findFirst({
+          where: { id: wo.productId, companyId },
+          select: { stockUnitName: true }
+        });
+        if (product?.stockUnitName) data.stockUom = product.stockUnitName;
+      }
+    }
+  }
 
   // ERPNext BOM "Is Active" is independent of draft/submit. We only demote
   // Active → Draft when unchecked; Submit action still promotes Draft → Active.
@@ -321,7 +395,7 @@ async function validateAndBuild(def, body, companyId, currentId) {
   }
   delete data.isActive;
 
-  // validate link fields
+  // validate link fields — always persist the linked record id so pickers round-trip
   for (const field of def.fields || []) {
     if (field.t !== 'link' || data[field.n] === undefined || data[field.n] === null || data[field.n] === '') continue;
     const target = linkTarget(field.o);
@@ -387,9 +461,64 @@ async function validateAndBuild(def, body, companyId, currentId) {
   return { data, childPayload };
 }
 
+async function enrichJobCardsFromWorkOrders(rows, companyId) {
+  const need = rows.filter((r) => r.productionOrderId && (!r.finishedGood || !r.bomNo || !r.stockUom || !r.postingDate));
+  if (!need.length) return;
+  const woIds = [...new Set(need.map((r) => r.productionOrderId).filter(Boolean))];
+  const orders = await prisma.manufacturingProductionOrder.findMany({
+    where: { companyId, id: { in: woIds } },
+    select: {
+      id: true,
+      productId: true,
+      productName: true,
+      bomId: true,
+      sourceWarehouseId: true,
+      wipWarehouseId: true,
+      finishedGoodsWarehouseId: true,
+      plannedQuantity: true
+    }
+  });
+  const byId = new Map(orders.map((o) => [o.id, o]));
+  const productIds = [...new Set(orders.map((o) => o.productId).filter(Boolean))];
+  const products = productIds.length
+    ? await prisma.product.findMany({
+        where: { id: { in: productIds } },
+        select: { id: true, name: true, stockUnitName: true, sku: true }
+      })
+    : [];
+  const productById = new Map(products.map((p) => [p.id, p]));
+
+  for (const row of rows) {
+    const wo = byId.get(row.productionOrderId);
+    if (!wo) continue;
+    const product = productById.get(wo.productId);
+    if (!row.finishedGood) row.finishedGood = wo.productId;
+    if (!row.productionItem) row.productionItem = wo.productId;
+    if (!row.itemName) row.itemName = wo.productName || product?.name || null;
+    if (!row.bomNo && wo.bomId) row.bomNo = wo.bomId;
+    if (!row.semiFgBom && wo.bomId) row.semiFgBom = wo.bomId;
+    if (!row.stockUom) row.stockUom = product?.stockUnitName || 'Nos';
+    if (!row.postingDate) row.postingDate = row.createdAt || new Date();
+    if (!row.sourceWarehouse && wo.sourceWarehouseId) row.sourceWarehouse = wo.sourceWarehouseId;
+    if (!row.wipWarehouse && (wo.wipWarehouseId || wo.sourceWarehouseId)) {
+      row.wipWarehouse = wo.wipWarehouseId || wo.sourceWarehouseId;
+    }
+    if (!row.targetWarehouse && wo.finishedGoodsWarehouseId) {
+      row.targetWarehouse = wo.finishedGoodsWarehouseId;
+    }
+    const planned = Number(row.plannedQuantity) || 0;
+    const completed = Number(row.completedQuantity) || 0;
+    if (!row.pendingQty) row.pendingQty = Math.max(0, planned - completed);
+    if (row.operationName && !row.operationNameLabel) row.operationNameLabel = row.operationName;
+  }
+}
+
 async function decorate(def, rows, companyId) {
   const out = rows.map((r) => ({ ...r }));
-  const linkFields = (def.fields || []).filter((f) => f.t === 'link' && String(f.n).endsWith('Id'));
+  if (def.model === 'manufacturingWorkOrder') {
+    await enrichJobCardsFromWorkOrders(out, companyId);
+  }
+  const linkFields = (def.fields || []).filter((f) => f.t === 'link');
   for (const field of linkFields) {
     const target = linkTarget(field.o);
     if (!target) continue;
@@ -399,7 +528,14 @@ async function decorate(def, rows, companyId) {
     if (!client) continue;
     const found = await client.findMany({ where: { id: { in: ids } }, select: selectFor(target) });
     const map = new Map(found.map((f) => [f.id, labelOf(target, f)]));
-    for (const row of out) row[`${field.n}Label`] = map.get(row[field.n]) || '';
+    for (const row of out) {
+      const fromDb = map.get(row[field.n]) || '';
+      if (fromDb) row[`${field.n}Label`] = fromDb;
+      else if (row[field.n] && !row[`${field.n}Label`]) {
+        // Free-text stored in a link column (legacy) — show the text itself
+        row[`${field.n}Label`] = String(row[field.n]);
+      }
+    }
   }
   if (def.model === 'manufacturingBOM') {
     // Match ERPNext: Is Active stays checked for Draft + Active; clear only when Obsolete.
@@ -436,8 +572,27 @@ async function options(target, req, query = {}) {
   if (modelHasColumn(link.model, 'disabled') && query.includeDisabled !== 'true') {
     where.disabled = false;
   }
-  if (modelHasColumn(link.model, 'status') && target === 'bom') {
-    where.status = 'Active';
+  if (target === 'warehouse') {
+    if (modelHasColumn(link.model, 'isActive')) where.isActive = true;
+    if (modelHasColumn(link.model, 'isDeleted')) where.isDeleted = false;
+  }
+  // Filter BOM / Routing / etc. by finished product when the form passes productId
+  if (query.productId && modelHasColumn(link.model, 'productId')) {
+    where.productId = String(query.productId);
+  }
+  if (modelHasColumn(link.model, 'status') && (target === 'bom' || target === 'routing')) {
+    // Show Active + Draft so newly created recipes appear; hide Obsolete
+    where.status = { in: ['Active', 'Draft'] };
+  }
+  // Work Order item picker: only products that already have a BOM
+  if (target === 'product' && String(query.hasBom || '') === 'true') {
+    const bomProducts = await prisma.manufacturingBOM.findMany({
+      where: { companyId, status: { in: ['Active', 'Draft'] } },
+      select: { productId: true },
+      distinct: ['productId']
+    });
+    const ids = bomProducts.map((b) => b.productId).filter(Boolean);
+    where.id = { in: ids.length ? ids : ['__none__'] };
   }
   const rows = await client.findMany({
     where,
@@ -448,7 +603,13 @@ async function options(target, req, query = {}) {
   return rows.map((row) => ({
     id: row.id,
     label: labelOf(link, row),
-    disabled: Boolean(row.disabled)
+    disabled: Boolean(row.disabled),
+    productId: row.productId || undefined,
+    productName: row.productName || undefined,
+    routingId: row.routingId || undefined,
+    bomId: row.bomId || undefined,
+    plannedQuantity: row.plannedQuantity || undefined,
+    status: row.status || undefined
   }));
 }
 
@@ -500,7 +661,50 @@ async function getSingleton(def, req) {
   return flat;
 }
 
+/**
+ * Resolve a Link target row for ERPNext-style fetch_from
+ * (e.g. productId.name → GET /docs/product/:id).
+ */
+async function getLinkRecord(resource, id, req) {
+  const link = linkTarget(resource);
+  if (!link) throw new HttpError(404, `Unknown link target: ${resource}`);
+  const client = prisma[link.model];
+  if (!client) throw new HttpError(404, `Unknown link target: ${resource}`);
+  const companyId = req.user.companyId;
+  let row = null;
+  if (resource === 'company') {
+    row = await client.findFirst({ where: { id: String(id) } });
+  } else if (link.model === 'product') {
+    row =
+      (await client.findFirst({ where: { id: String(id), companyId } })) ||
+      (await client.findFirst({ where: { id: String(id) } }));
+  } else {
+    row = await client.findFirst({
+      where: modelHasColumn(link.model, 'companyId')
+        ? { id: String(id), companyId }
+        : { id: String(id) }
+    });
+  }
+  if (!row) throw new HttpError(404, `${resource} not found`);
+  return {
+    row,
+    meta: {
+      doctype: resource,
+      statuses: null,
+      fields: [],
+      actions: [],
+      buttons: []
+    }
+  };
+}
+
 async function get(resource, id, req) {
+  // Allow fetch_from against link masters that are not Manufacturing doctypes
+  // (product, bom, routing, work-order as link row, …)
+  if (!registry[resource] && LINK_TARGETS[resource]) {
+    return getLinkRecord(resource, id, req);
+  }
+  // work-order exists as a doctype AND as a link target — use doctype path below
   const def = definition(resource);
   if (def.singleton) {
     const row = await getSingleton(def, req);
@@ -527,8 +731,11 @@ async function get(resource, id, req) {
   const actions = (def.actions || []).map((action) => ({
     ...action,
     available: !status || (action.from || []).includes(status),
-    allowed: true
+    allowed: !status || (action.from || []).includes(status)
   }));
+  const buttons = (def.buttons || [])
+    .filter((button) => !button.from || !status || button.from.includes(status))
+    .map((button) => ({ ...button, available: true, allowed: true }));
   return {
     row: decorated,
     meta: {
@@ -536,9 +743,66 @@ async function get(resource, id, req) {
       statuses: def.statuses || null,
       fields: def.fields || [],
       actions,
-      buttons: def.buttons || []
+      buttons
     }
   };
+}
+
+async function defaultWarehouseId(companyId, preferred) {
+  if (preferred) {
+    const found = await prisma.location.findFirst({
+      where: { id: String(preferred), companyId, isActive: true },
+      select: { id: true }
+    });
+    if (found) return found.id;
+  }
+  const fallback = await prisma.location.findFirst({
+    where: { companyId, isActive: true },
+    orderBy: [{ isDefault: 'desc' }, { createdAt: 'asc' }],
+    select: { id: true }
+  });
+  return fallback?.id || null;
+}
+
+async function applyWorkOrderDefaults(data, companyId) {
+  if (!data.bomId && data.productId) {
+    const bom = await prisma.manufacturingBOM.findFirst({
+      where: { companyId, productId: String(data.productId), status: 'Active' },
+      orderBy: [{ isDefault: 'desc' }, { updatedAt: 'desc' }]
+    });
+    if (bom) {
+      data.bomId = bom.id;
+      data.bomVersion = bom.version;
+      if (!data.routingId && bom.routingId) data.routingId = bom.routingId;
+      if (!data.sourceWarehouseId && bom.defaultSourceWarehouse) {
+        data.sourceWarehouseId = bom.defaultSourceWarehouse;
+      }
+      if (!data.finishedGoodsWarehouseId && bom.defaultTargetWarehouse) {
+        data.finishedGoodsWarehouseId = bom.defaultTargetWarehouse;
+      }
+    }
+  }
+  if (!data.routingId && data.productId) {
+    const routing = await prisma.manufacturingRouting.findFirst({
+      where: { companyId, productId: String(data.productId), status: 'Active' },
+      orderBy: { updatedAt: 'desc' },
+      select: { id: true }
+    });
+    if (routing) data.routingId = routing.id;
+  }
+  const source = await defaultWarehouseId(companyId, data.sourceWarehouseId);
+  if (!source) throw new HttpError(400, 'Source warehouse is required');
+  data.sourceWarehouseId = source;
+  data.finishedGoodsWarehouseId =
+    (await defaultWarehouseId(companyId, data.finishedGoodsWarehouseId)) || source;
+  if (data.wipWarehouseId) {
+    data.wipWarehouseId = await defaultWarehouseId(companyId, data.wipWarehouseId);
+  }
+  if (!data.locationId) data.locationId = data.sourceWarehouseId;
+  if (data.plannedQuantity != null && data.remainingQuantity == null) {
+    data.remainingQuantity = Number(data.plannedQuantity) || 0;
+  }
+  return data;
 }
 
 async function create(resource, req, body = {}) {
@@ -548,8 +812,18 @@ async function create(resource, req, body = {}) {
   const client = modelClient(def);
   const { data, childPayload } = await validateAndBuild(def, body, companyId, null);
 
+  if (resource === 'work-order') {
+    await applyWorkOrderDefaults(data, companyId);
+  }
+
   if (def.numberField && modelHasColumn(def.model, def.numberField) && !data[def.numberField]) {
-    data[def.numberField] = await nextNumber(client, def.numberField, def.numberPrefix || 'DOC', companyId);
+    data[def.numberField] = await nextNumber(
+      client,
+      def.numberField,
+      def.numberPrefix || 'DOC',
+      companyId,
+      { resource, documentType: def.numberDocumentType }
+    );
   }
   if (def.statuses && data.status === undefined) data.status = def.statuses[0];
   data.companyId = companyId;
@@ -628,7 +902,65 @@ async function remove(resource, id, req) {
   return { id: existing.id };
 }
 
-async function runAction(resource, id, key, req) {
+function invokeMfgHandler(handler, req, params = {}, body = {}) {
+  return new Promise((resolve, reject) => {
+    const fakeReq = {
+      ...req,
+      params: { ...(req.params || {}), ...params },
+      body: body || {},
+      query: req.query || {},
+      mfg: {
+        companyId: req.user?.companyId,
+        userId: userIdOf(req)
+      }
+    };
+    const fakeRes = {
+      statusCode: 200,
+      status(code) {
+        this.statusCode = code;
+        return this;
+      },
+      json(payload) {
+        if (this.statusCode >= 400 || payload?.success === false) {
+          reject(new HttpError(this.statusCode || 400, payload?.message || 'Action failed'));
+        } else {
+          resolve(payload?.data);
+        }
+        return this;
+      }
+    };
+    Promise.resolve(handler(fakeReq, fakeRes)).catch(reject);
+  });
+}
+
+async function runWorkOrderFactoryAction(id, key, req, body = {}) {
+  // Lazy require avoids circular load with manufacturingController.
+  const mfg = require('../controllers/manufacturingController');
+  const map = {
+    release: mfg.releaseOrder,
+    start: mfg.startOrder,
+    pause: mfg.pauseOrder,
+    resume: mfg.resumeOrder,
+    complete: mfg.completeOrder,
+    close: mfg.closeOrder,
+    cancel: mfg.cancelOrder
+  };
+  const handler = map[key];
+  if (!handler) throw new HttpError(400, `Work Order has no action "${key}"`);
+  await invokeMfgHandler(handler, req, { id: String(id) }, body);
+  return get('work-order', id, req).then((r) => r.row);
+}
+
+async function runWorkOrderButton(id, key, req, body = {}) {
+  const mfg = require('../controllers/manufacturingController');
+  if (key === 'issue-materials') {
+    await invokeMfgHandler(mfg.issueMaterials, req, { id: String(id) }, body || {});
+    return get('work-order', id, req).then((r) => r.row);
+  }
+  throw new HttpError(400, `Work Order has no button "${key}"`);
+}
+
+async function runAction(resource, id, key, req, body = {}) {
   const def = definition(resource);
   const companyId = req.user.companyId;
   const client = modelClient(def);
@@ -639,6 +971,13 @@ async function runAction(resource, id, key, req) {
   if (!(action.from || []).includes(row.status)) {
     throw new HttpError(400, `"${key}" is not allowed while the document is ${row.status}`);
   }
+
+  // Work Orders must reserve materials, create job cards, and post stock —
+  // not only flip status labels.
+  if (resource === 'work-order') {
+    return runWorkOrderFactoryAction(id, key, req, body);
+  }
+
   const patch = { status: action.to };
   if (modelHasColumn(def.model, 'updatedBy')) patch.updatedBy = userIdOf(req) || undefined;
   if (action.key === 'start' && modelHasColumn(def.model, 'actualStartDate') && !row.actualStartDate) {
@@ -656,6 +995,13 @@ async function runAction(resource, id, key, req) {
   const updated = await client.update({ where: { id: row.id }, data: patch, include: def.include || undefined });
   const [decorated] = await decorate(def, [updated], companyId);
   return decorated;
+}
+
+async function runButton(resource, id, key, req, body = {}) {
+  if (resource === 'work-order') {
+    return runWorkOrderButton(id, key, req, body);
+  }
+  throw new HttpError(400, 'No buttons configured');
 }
 
 async function counts(resources, req) {
@@ -691,6 +1037,7 @@ module.exports = {
   options,
   list,
   get,
+  runButton,
   create,
   update,
   remove,

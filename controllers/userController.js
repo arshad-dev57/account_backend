@@ -1684,6 +1684,19 @@ exports.forgotPassword = async (req, res) => {
 
     console.log('🔑 [forgotPassword] OTP Generated:', otp);
 
+    // Local/dev: skip outbound email — pick OTP from this terminal log
+    const skipEmail =
+      process.env.NODE_ENV !== 'production' ||
+      process.env.SKIP_OTP_EMAIL === 'true';
+
+    if (skipEmail) {
+      console.log('📬 [forgotPassword] Email skipped (local). Use OTP from terminal:', otp);
+      return res.status(200).json({
+        success: true,
+        message: 'OTP logged to server terminal (email skipped in local)'
+      });
+    }
+
     try {
       await emailService.sendOTPEmail(email, otp, user.firstName, 'reset');
       console.log('✅ [forgotPassword] OTP sent successfully');
