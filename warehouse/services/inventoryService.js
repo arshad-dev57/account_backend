@@ -54,7 +54,14 @@ async function getIssuedByInvoiceQty(tx, { companyId, productId, orderId }) {
 
 /**
  * Physical stock-out for posted sales invoices.
- * Skips qty already issued by a confirmed delivery on the same order.
+ *
+ * Sales Order flow: stock is reserved on SO create and physically issued only
+ * when Delivery is confirmed (Delivery.confirmDelivery). Invoicing an order
+ * without a delivery must NOT reduce on-hand stock.
+ *
+ * Manual invoices (no orderId): still stock-out on post.
+ * Order-linked invoices that already have confirmed deliveries: skip here
+ * (delivery already issued); do not issue undelivered invoiced qty.
  */
 async function applySalesInvoiceStockOut(tx, { invoice, userId }) {
   const alreadyMoved = await tx.stockMovement.count({
@@ -66,19 +73,16 @@ async function applySalesInvoiceStockOut(tx, { invoice, userId }) {
   });
   if (alreadyMoved > 0) return;
 
-  let orderLocationId = null;
+  // SO → Invoice (with or without delivery): never issue warehouse stock here.
+  // Delivery confirmation is the single stock-out point for order-linked sales.
   if (invoice.orderId) {
-    const order = await tx.order.findUnique({
-      where: { id: invoice.orderId },
-      select: { locationId: true },
-    });
-    orderLocationId = order?.locationId || null;
+    return;
   }
 
   const locationId = await resolveLocationId(
     tx,
     invoice.companyId,
-    invoice.locationId || orderLocationId,
+    invoice.locationId || null,
     userId,
     { required: false }
   );
@@ -88,23 +92,16 @@ async function applySalesInvoiceStockOut(tx, { invoice, userId }) {
     const invoicedQty = Number(item.quantity) || 0;
     if (invoicedQty <= 0) continue;
 
-    const deliveredQty = invoice.orderId
-      ? await getConfirmedDeliveredQty(tx, {
-          orderId: invoice.orderId,
-          productId: item.productId,
-        })
-      : 0;
-    const qtyToIssue = Math.max(0, invoicedQty - deliveredQty);
+    const qtyToIssue = invoicedQty;
     if (qtyToIssue <= 0) continue;
 
-    const fromOrder = Boolean(invoice.orderId);
     const adj = await adjustLocationStock(tx, {
       companyId: invoice.companyId,
       productId: item.productId,
       locationId,
       delta: -qtyToIssue,
-      reservedDelta: fromOrder ? -qtyToIssue : 0,
-      checkAvailable: !fromOrder,
+      reservedDelta: 0,
+      checkAvailable: true,
       productName: item.productName,
     });
 

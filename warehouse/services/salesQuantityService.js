@@ -377,6 +377,27 @@ async function getDeliveryInvoiceRemaining(delivery, { tx = prisma } = {}) {
   const invoicedMap = await getInvoicedQtyForDelivery(delivery.id, { tx });
   const orderItems = delivery.salesOrder?.items || [];
 
+  // If the linked sales order is already fully invoiced, nothing remains on this DN
+  // (covers SO→Invoice before/without delivery linkage).
+  if (delivery.salesOrderId) {
+    let order = delivery.salesOrder;
+    if (!order?.items?.length) {
+      order = await tx.order.findUnique({
+        where: { id: delivery.salesOrderId },
+        include: { items: true },
+      });
+    }
+    if (order?.items?.length) {
+      const orderRem = await getOrderInvoiceRemaining(order, {
+        tx,
+        allowUndelivered: true,
+      });
+      if (!orderRem.hasRemaining) {
+        return { items: [], hasRemaining: false, invoicedMap };
+      }
+    }
+  }
+
   // Cap delivery remaining by order-level invoiced qty (prevents order+delivery double-bill)
   const orderInvoicedCache = {};
   const resolveLineOrderId = (item) => {

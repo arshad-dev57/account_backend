@@ -310,6 +310,73 @@ class PurchaseOrderModel {
       };
     };
 
+    const withReceiving = Array.isArray(orders) ? list.map(enrich) : enrich(list[0]);
+    return this.attachInvoiceProgress(withReceiving);
+  }
+
+  /**
+   * Match available-pos: any active purchase invoice on the PO means
+   * Create Invoice should be hidden (no remaining billable source).
+   */
+  static async attachInvoiceProgress(orders) {
+    const list = Array.isArray(orders) ? orders : [orders];
+    if (!list.length) return orders;
+
+    const orderIds = list.map((o) => o.id).filter(Boolean);
+    if (!orderIds.length) return orders;
+
+    const [directInvoices, sourceLinks] = await Promise.all([
+      prisma.purchaseInvoice.findMany({
+        where: {
+          purchaseOrderId: { in: orderIds },
+          isActive: true,
+          isDeleted: false,
+          invoiceStatus: { notIn: ['Cancelled'] },
+        },
+        select: { id: true, purchaseOrderId: true },
+      }),
+      prisma.purchaseInvoiceSource.findMany({
+        where: { purchaseOrderId: { in: orderIds } },
+        select: {
+          purchaseOrderId: true,
+          invoice: {
+            select: {
+              id: true,
+              isActive: true,
+              isDeleted: true,
+              invoiceStatus: true,
+            },
+          },
+        },
+      }),
+    ]);
+
+    const invoicedPoIds = new Set();
+    for (const inv of directInvoices) {
+      if (inv.purchaseOrderId) invoicedPoIds.add(inv.purchaseOrderId);
+    }
+    for (const link of sourceLinks) {
+      const inv = link.invoice;
+      if (
+        link.purchaseOrderId &&
+        inv &&
+        inv.isActive &&
+        !inv.isDeleted &&
+        inv.invoiceStatus !== 'Cancelled'
+      ) {
+        invoicedPoIds.add(link.purchaseOrderId);
+      }
+    }
+
+    const enrich = (order) => {
+      const hasActiveInvoice = invoicedPoIds.has(order.id);
+      return {
+        ...order,
+        hasActiveInvoice,
+        hasInvoiceRemaining: !hasActiveInvoice,
+      };
+    };
+
     return Array.isArray(orders) ? list.map(enrich) : enrich(list[0]);
   }
 

@@ -262,11 +262,31 @@ const getGoodsReceivings = async (req, res) => {
       GoodsReceiving.getStats(companyId, locationId || null)
     ]);
 
+    const PurchaseInvoice = require('../models/PurchaseInvoice');
+    const confirmedGrns = grns.filter((g) => g.confirmedAt);
+    let remainingByGrnId = new Map();
+    if (confirmedGrns.length && companyId) {
+      try {
+        const prepared = await PurchaseInvoice.prepareGrnsForInvoicing(
+          confirmedGrns,
+          companyId
+        );
+        remainingByGrnId = new Map(
+          prepared.map((p) => [p.grn.id, (p.totalQuantity || 0) > 0])
+        );
+      } catch (err) {
+        console.warn('GRN invoice remaining enrich failed:', err?.message);
+      }
+    }
+
     const enriched = grns.map((grn) => ({
       ...grn,
       canConfirm: Boolean(grn.canConfirm) && !grn.confirmedAt,
       canEdit: Boolean(grn.canEdit) && !grn.confirmedAt,
       canDelete: Boolean(grn.canDelete) && !grn.confirmedAt,
+      hasInvoiceRemaining: grn.confirmedAt
+        ? remainingByGrnId.get(grn.id) === true
+        : false,
     }));
 
     res.status(200).json({
