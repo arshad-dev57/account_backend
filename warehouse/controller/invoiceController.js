@@ -229,7 +229,14 @@ const getInvoiceById = async (req, res) => {
 // ============================================================
 const getInvoiceByNumber = async (req, res) => {
   try {
-    const invoice = await WarehouseInvoice.findByInvoiceNumber(req.params.invoiceNumber);
+    const companyId =
+      req.method === 'GET' || req.method === 'HEAD'
+        ? (req.companyIdFilter ?? req.user.companyId)
+        : req.user.companyId;
+    const invoice = await WarehouseInvoice.findByInvoiceNumber(
+      req.params.invoiceNumber,
+      companyId
+    );
     if (!invoice) {
       return res.status(404).json({ success: false, message: 'Invoice not found' });
     }

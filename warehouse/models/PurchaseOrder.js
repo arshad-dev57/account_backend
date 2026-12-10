@@ -350,9 +350,12 @@ class PurchaseOrderModel {
   // ============================================================
   // GET PURCHASE ORDER BY NUMBER
   // ============================================================
-  static async findByOrderNumber(orderNumber) {
-    const order = await prisma.purchaseOrder.findUnique({
-      where: { orderNumber },
+  static async findByOrderNumber(orderNumber, companyId = null) {
+    const order = await prisma.purchaseOrder.findFirst({
+      where: {
+        orderNumber,
+        ...(companyId ? { companyId } : {}),
+      },
       include: {
         items: {
           include: {

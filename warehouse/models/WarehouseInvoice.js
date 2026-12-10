@@ -99,6 +99,21 @@ class WarehouseInvoiceModel {
     });
   }
 
+  static async findByInvoiceNumber(invoiceNumber, companyId = null) {
+    return prisma.warehouseInvoice.findFirst({
+      where: {
+        invoiceNumber,
+        ...(companyId ? { companyId } : {}),
+      },
+      include: {
+        items: true,
+        order: { select: { id: true, orderNumber: true } },
+        customer: { select: { id: true, name: true, email: true } },
+        creator: { select: { id: true, firstName: true, lastName: true } },
+      },
+    });
+  }
+
   static async update(id, data) {
     return prisma.warehouseInvoice.update({
       where: { id },

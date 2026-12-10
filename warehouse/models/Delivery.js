@@ -757,9 +757,12 @@ class DeliveryModel {
   // ============================================================
   // GET DELIVERY BY DELIVERY NUMBER
   // ============================================================
-  static async findByDeliveryNumber(deliveryNumber) {
-    return await prisma.delivery.findUnique({
-      where: { deliveryNumber },
+  static async findByDeliveryNumber(deliveryNumber, companyId = null) {
+    return await prisma.delivery.findFirst({
+      where: {
+        deliveryNumber,
+        ...(companyId ? { companyId } : {}),
+      },
       include: {
         items: {
           include: {

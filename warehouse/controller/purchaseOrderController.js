@@ -262,9 +262,9 @@ const getPurchaseOrderByNumber = async (req, res) => {
     const companyId = (req.method === 'GET' || req.method === 'HEAD') ? (req.companyIdFilter ?? req.user.companyId) : req.user.companyId;
     const { orderNumber } = req.params;
 
-    const order = await PurchaseOrder.findByOrderNumber(orderNumber);
+    const order = await PurchaseOrder.findByOrderNumber(orderNumber, companyId);
 
-    if (!order || order.companyId !== companyId) {
+    if (!order) {
       return res.status(404).json({
         success: false,
         message: 'Purchase order not found'

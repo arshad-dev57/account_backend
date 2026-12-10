@@ -3129,7 +3129,7 @@ model OrderItem {
 
 model Order {
   id                   String    @id @default(uuid())
-  orderNumber          String    @unique @map("order_number")
+  orderNumber          String    @map("order_number")
   orderDate            DateTime  @default(now()) @map("order_date")
   expectedDeliveryDate DateTime? @map("expected_delivery_date")
 
@@ -3223,6 +3223,7 @@ model Order {
   convertedQuotation Quotation?         @relation("ConvertedQuotation")
   salesInvoices      SalesInvoice[]
 
+  @@unique([companyId, orderNumber])
   @@index([orderNumber])
   @@index([customerId])
   @@index([orderStatus])
@@ -3462,7 +3463,7 @@ model WarehousePurchaseItem {
 
 model WarehousePurchase {
   id                   String    @id @default(uuid())
-  purchaseNumber       String    @unique @map("purchase_number")
+  purchaseNumber       String    @map("purchase_number")
   purchaseDate         DateTime  @default(now()) @map("purchase_date")
   expectedDeliveryDate DateTime? @map("expected_delivery_date")
   receivedDate         DateTime? @map("received_date")
@@ -3504,6 +3505,7 @@ model WarehousePurchase {
   updater        User?                   @relation("WarehousePurchaseUpdater", fields: [updatedBy], references: [id])
   company        Company?                @relation("WarehousePurchaseCompany", fields: [companyId], references: [id])
 
+  @@unique([companyId, purchaseNumber])
   @@index([purchaseNumber])
   @@index([supplierId])
   @@index([purchaseStatus])
@@ -3544,7 +3546,7 @@ model WarehouseInvoiceItem {
 
 model WarehouseInvoice {
   id            String   @id @default(uuid())
-  invoiceNumber String   @unique @map("invoice_number")
+  invoiceNumber String   @map("invoice_number")
   invoiceDate   DateTime @default(now()) @map("invoice_date")
   dueDate       DateTime @map("due_date")
 
@@ -3590,6 +3592,7 @@ model WarehouseInvoice {
   creditNotes           CreditNote[]
   company               Company?               @relation("WarehouseInvoiceCompany", fields: [companyId], references: [id])
 
+  @@unique([companyId, invoiceNumber])
   @@index([invoiceNumber])
   @@index([orderId])
   @@index([customerId])
@@ -5183,7 +5186,7 @@ model DeliveryItem {
 
 model Delivery {
   id               String   @id @default(uuid())
-  deliveryNumber   String   @unique @map("delivery_number")
+  deliveryNumber   String   @map("delivery_number")
   salesOrderId     String   @map("sales_order_id")
   salesOrderNumber String   @map("sales_order_number")
   customerId       String   @map("customer_id")
@@ -5220,6 +5223,7 @@ model Delivery {
   location      Location?      @relation(fields: [locationId], references: [id])
   salesInvoices SalesInvoice[]
 
+  @@unique([companyId, deliveryNumber])
   @@index([deliveryNumber])
   @@index([salesOrderId])
   @@index([customerId])
@@ -5263,7 +5267,7 @@ model QuotationItem {
 
 model Quotation {
   id              String  @id @default(uuid())
-  quotationNumber String  @unique @map("quotation_number")
+  quotationNumber String  @map("quotation_number")
   customerId      String  @map("customer_id")
   customerName    String  @map("customer_name")
   customerEmail   String? @map("customer_email")
@@ -5318,6 +5322,7 @@ model Quotation {
   crmOpportunity CrmOpportunity? @relation("OpportunityQuotations", fields: [opportunityId], references: [id], onDelete: SetNull)
 
   @@unique([convertedOrderId])
+  @@unique([companyId, quotationNumber])
   @@index([quotationNumber])
   @@index([customerId])
   @@index([status])
@@ -5365,7 +5370,7 @@ model PurchaseOrderItem {
 
 model PurchaseOrder {
   id              String  @id @default(uuid())
-  orderNumber     String  @unique @map("order_number")
+  orderNumber     String  @map("order_number")
   supplierId      String  @map("supplier_id")
   supplierName    String  @map("supplier_name")
   supplierEmail   String? @map("supplier_email")
@@ -5426,6 +5431,7 @@ model PurchaseOrder {
   invoiceSources       PurchaseInvoiceSource[]
   importPurchaseOrders ImportPurchaseOrder[]
 
+  @@unique([companyId, orderNumber])
   @@index([orderNumber])
   @@index([supplierId])
   @@index([status])
@@ -5464,7 +5470,7 @@ model PurchaseRequisitionItem {
 
 model PurchaseRequisition {
   id                String    @id @default(uuid())
-  requisitionNumber String    @unique @map("requisition_number")
+  requisitionNumber String    @map("requisition_number")
   title             String?
   department        String?
   priority          String    @default("Normal") // Low | Normal | High | Urgent
@@ -5504,6 +5510,7 @@ model PurchaseRequisition {
   company           Company?                  @relation("PurchaseRequisitionCompany", fields: [companyId], references: [id])
   location          Location?                 @relation(fields: [locationId], references: [id])
 
+  @@unique([companyId, requisitionNumber])
   @@index([requisitionNumber])
   @@index([status])
   @@index([requiredDate])
@@ -5570,7 +5577,7 @@ model GoodsReceivingPurchaseOrder {
 
 model GoodsReceiving {
   id                   String   @id @default(uuid())
-  grnNumber            String   @unique @map("grn_number")
+  grnNumber            String   @map("grn_number")
   purchaseOrderId      String   @map("purchase_order_id")
   purchaseOrderNumber  String   @map("purchase_order_number")
   purchaseOrderNumbers String?  @map("purchase_order_numbers")
@@ -5621,6 +5628,7 @@ model GoodsReceiving {
   purchaseReturnItems PurchaseReturnItem[]
   importGrns          ImportGrn[]
 
+  @@unique([companyId, grnNumber])
   @@index([grnNumber])
   @@index([purchaseOrderId])
   @@index([supplierId])
@@ -5689,7 +5697,7 @@ model PurchaseInvoiceSource {
 
 model PurchaseInvoice {
   id                String  @id @default(uuid())
-  invoiceNumber     String  @unique @map("invoice_number")
+  invoiceNumber     String  @map("invoice_number")
   supplierId        String  @map("supplier_id")
   supplierName      String  @map("supplier_name")
   supplierEmail     String? @map("supplier_email")
@@ -5778,6 +5786,7 @@ model PurchaseInvoice {
   importSupplierBills  ImportSupplierBill[]
   installmentSchedules PurchaseInstallmentSchedule[]
 
+  @@unique([companyId, invoiceNumber])
   @@index([invoiceNumber])
   @@index([supplierId])
   @@index([purchaseOrderId])
@@ -5855,7 +5864,7 @@ model SalesInvoiceItem {
 
 model SalesInvoice {
   id              String  @id @default(uuid())
-  invoiceNumber   String  @unique @map("invoice_number")
+  invoiceNumber   String  @map("invoice_number")
   orderId         String? @map("order_id")
   orderNumber     String? @map("order_number")
   posSaleId       String? @map("pos_sale_id")
@@ -5937,6 +5946,7 @@ model SalesInvoice {
   creditNotes          CreditNote[]
   installmentSchedules SalesInstallmentSchedule[]
 
+  @@unique([companyId, invoiceNumber])
   @@index([invoiceNumber])
   @@index([orderId])
   @@index([deliveryId])
@@ -6933,7 +6943,7 @@ model ManufacturingMachine {
 
 model ManufacturingProductionOrder {
   id                       String    @id @default(uuid())
-  orderNumber              String    @unique @map("order_number")
+  orderNumber              String    @map("order_number")
   productId                String    @map("product_id")
   productName              String    @map("product_name")
   bomId                    String?   @map("bom_id")
@@ -6994,6 +7004,7 @@ model ManufacturingProductionOrder {
   costVariances             ManufacturingCostVariance[]
   textileConeWindingEntries TextileConeWindingEntry[]          @relation("TextileWindingProductionOrder")
 
+  @@unique([companyId, orderNumber])
   @@index([orderNumber])
   @@index([productId])
   @@index([status])
@@ -7496,7 +7507,7 @@ model ManufacturingMaintenanceRequest {
 
 model ManufacturingMaintenanceOrder {
   id             String    @id @default(uuid())
-  orderNumber    String    @unique @map("order_number")
+  orderNumber    String    @map("order_number")
   requestId      String?   @map("request_id")
   machineId      String    @map("machine_id")
   technicianId   String?   @map("technician_id")
@@ -7525,6 +7536,7 @@ model ManufacturingMaintenanceOrder {
   updater    User?                            @relation("ManufacturingMaintenanceOrderUpdater", fields: [updatedBy], references: [id])
   company    Company                          @relation("ManufacturingMaintenanceOrderCompany", fields: [companyId], references: [id])
 
+  @@unique([companyId, orderNumber])
   @@index([orderNumber])
   @@index([requestId])
   @@index([machineId])
@@ -7575,7 +7587,7 @@ model ManufacturingSubcontractVendor {
 
 model ManufacturingSubcontractOrder {
   id                   String    @id @default(uuid())
-  orderNumber          String    @unique @map("order_number")
+  orderNumber          String    @map("order_number")
   vendorId             String    @map("vendor_id")
   productionOrderId    String?   @map("production_order_id")
   productId            String    @map("product_id")
@@ -7607,6 +7619,7 @@ model ManufacturingSubcontractOrder {
   materialsSent     ManufacturingSubcontractMaterialSent[]
   materialsReceived ManufacturingSubcontractMaterialReceived[]
 
+  @@unique([companyId, orderNumber])
   @@index([orderNumber])
   @@index([vendorId])
   @@index([productionOrderId])

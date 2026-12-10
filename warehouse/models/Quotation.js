@@ -382,9 +382,12 @@ class QuotationModel {
   // ============================================================
   // GET QUOTATION BY NUMBER
   // ============================================================
-  static async findByQuotationNumber(quotationNumber) {
-    return await prisma.quotation.findUnique({
-      where: { quotationNumber },
+  static async findByQuotationNumber(quotationNumber, companyId = null) {
+    return await prisma.quotation.findFirst({
+      where: {
+        quotationNumber,
+        ...(companyId ? { companyId } : {}),
+      },
       include: {
         items: {
           include: {

@@ -666,9 +666,12 @@ class GoodsReceivingModel {
   // ============================================================
   // GET GOODS RECEIVING BY GRN NUMBER
   // ============================================================
-  static async findByGRNNumber(grnNumber) {
-    const grn = await prisma.goodsReceiving.findUnique({
-      where: { grnNumber },
+  static async findByGRNNumber(grnNumber, companyId = null) {
+    const grn = await prisma.goodsReceiving.findFirst({
+      where: {
+        grnNumber,
+        ...(companyId ? { companyId } : {}),
+      },
       include: {
         items: {
           include: {

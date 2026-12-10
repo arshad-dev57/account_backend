@@ -1283,9 +1283,12 @@ class SalesInvoiceModel {
   // ============================================================
   // GET INVOICE BY NUMBER
   // ============================================================
-  static async findByInvoiceNumber(invoiceNumber) {
-    return await prisma.salesInvoice.findUnique({
-      where: { invoiceNumber },
+  static async findByInvoiceNumber(invoiceNumber, companyId = null) {
+    return await prisma.salesInvoice.findFirst({
+      where: {
+        invoiceNumber,
+        ...(companyId ? { companyId } : {}),
+      },
       include: {
         items: { include: { product: true } },
         customer: true,

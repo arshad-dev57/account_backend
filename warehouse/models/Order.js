@@ -263,9 +263,12 @@ class OrderModel {
   // ============================================================
   // FIND ORDER BY ORDER NUMBER
   // ============================================================
-  static async findByOrderNumber(orderNumber) {
-    return await prisma.order.findUnique({
-      where: { orderNumber },
+  static async findByOrderNumber(orderNumber, companyId = null) {
+    return await prisma.order.findFirst({
+      where: {
+        orderNumber,
+        ...(companyId ? { companyId } : {}),
+      },
       include: {
         items: {
           include: {

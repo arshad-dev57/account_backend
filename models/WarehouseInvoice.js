@@ -365,9 +365,12 @@ class WarehouseInvoiceModel {
   // ============================================================
   // FIND BY INVOICE NUMBER
   // ============================================================
-  static async findByInvoiceNumber(invoiceNumber) {
-    return await prisma.warehouseInvoice.findUnique({
-      where: { invoiceNumber },
+  static async findByInvoiceNumber(invoiceNumber, companyId = null) {
+    return await prisma.warehouseInvoice.findFirst({
+      where: {
+        invoiceNumber,
+        ...(companyId ? { companyId } : {}),
+      },
       include: {
         items: true,
         order: { select: { id: true, orderNumber: true } },
