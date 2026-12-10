@@ -187,6 +187,49 @@ function formatDocumentNumber(prefix, number, padLength = 4) {
   return `${p}-${String(n).padStart(pad, '0')}`;
 }
 
+/**
+ * Optional occupancy checks so allocateNextNumber can skip already-used numbers
+ * when the series counter is behind existing documents.
+ * Returns true when the formatted number is already taken for this company.
+ */
+const DOCUMENT_NUMBER_OCCUPANCY = {
+  'sale-invoice': async (client, companyId, number) =>
+    Boolean(
+      await client.salesInvoice.findFirst({
+        where: { companyId, invoiceNumber: number },
+        select: { id: true },
+      })
+    ),
+  'purchase-invoice': async (client, companyId, number) =>
+    Boolean(
+      await client.purchaseInvoice.findFirst({
+        where: { companyId, invoiceNumber: number },
+        select: { id: true },
+      })
+    ),
+  'sale-order': async (client, companyId, number) =>
+    Boolean(
+      await client.order.findFirst({
+        where: { companyId, orderNumber: number },
+        select: { id: true },
+      })
+    ),
+  'purchase-order': async (client, companyId, number) =>
+    Boolean(
+      await client.purchaseOrder.findFirst({
+        where: { companyId, orderNumber: number },
+        select: { id: true },
+      })
+    ),
+  delivery: async (client, companyId, number) =>
+    Boolean(
+      await client.delivery.findFirst({
+        where: { companyId, deliveryNumber: number },
+        select: { id: true },
+      })
+    ),
+};
+
 function db() {
   return prisma;
 }
@@ -417,13 +460,26 @@ async function allocateNextNumber(companyId, documentType, opts = {}) {
     return `${prefix}-${stamp}`;
   }
 
-  const allocated = series.nextNumber;
+  // Skip numbers already used (counter can lag after imports / failed creates /
+  // legacy global uniqueness). Advance until a free company-scoped number is found.
+  const occupancyCheck = DOCUMENT_NUMBER_OCCUPANCY[type] || null;
+  let candidate = Number(series.nextNumber) || 1;
+  let formatted = formatDocumentNumber(series.prefix, candidate, series.padLength);
+  let safety = 0;
+  while (occupancyCheck && safety < 100) {
+    const taken = await occupancyCheck(client, companyId, formatted);
+    if (!taken) break;
+    candidate += 1;
+    formatted = formatDocumentNumber(series.prefix, candidate, series.padLength);
+    safety += 1;
+  }
+
   await client.documentNumberSeries.update({
     where: { id: series.id },
-    data: { nextNumber: allocated + 1 },
+    data: { nextNumber: candidate + 1 },
   });
 
-  return formatDocumentNumber(series.prefix, allocated, series.padLength);
+  return formatted;
 }
 
 /**
