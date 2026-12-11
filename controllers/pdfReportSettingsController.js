@@ -89,7 +89,9 @@ function serialize(row) {
 }
 
 function normalizeLayout(value, fallback = 'classic') {
-  return ['classic', 'modern', 'minimal'].includes(value) ? value : fallback;
+  return ['classic', 'modern', 'minimal', 'sales_tax'].includes(value)
+    ? value
+    : fallback;
 }
 
 function normalizePosition(value, fallback = 'left') {
