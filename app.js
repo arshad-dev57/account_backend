@@ -127,6 +127,7 @@ app.use('/api/admin/roles', roleRoutes);
 app.use('/api/deliveries', deliveryRoutes);
 app.use('/api/profile', profileRoutes);
 app.use('/api/pdf-report-settings', require('./routes/pdfReportSettingsRoutes'));
+app.use('/api/quotation-settings', require('./routes/quotationSettingsRoutes'));
 app.use('/api/subscription', subscriptionRoutes);
 
 app.use('/api/chart-of-accounts', chartOfAccountRoutes);

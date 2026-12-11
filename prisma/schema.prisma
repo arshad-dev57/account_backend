@@ -211,6 +211,7 @@ model Company {
   recipes                           Recipe[]
   posAuditLogs                      POSAuditLog[]
   pdfReportSettings                 PdfReportSetting[]
+  quotationSettings                 QuotationSetting[]
   supportTickets                    SupportTicket[]
   locations                         Location[]
   salespersons                      Salesperson[]                      @relation("SalespersonCompany")
@@ -986,6 +987,7 @@ model User {
   createdAuditLogs                           POSAuditLog[]                      @relation("AuditCreator")
   approvedExemptions                         TaxExemption[]                     @relation("ExemptionApprover")
   pdfReportSettings                          PdfReportSetting[]                 @relation("PdfReportSettingOwner")
+  quotationSettings                          QuotationSetting[]                 @relation("QuotationSettingOwner")
   hrEmployee                                 HrEmployee?
   hrPayrollRunsInitiated                     HrPayrollRun[]                     @relation("HrPayrollRunInitiator")
   manufacturingBOMsCreated                   ManufacturingBOM[]                 @relation("ManufacturingBOMCreator")
@@ -2222,6 +2224,54 @@ model PdfReportSetting {
   @@index([companyId])
   @@index([userId])
   @@map("pdf_report_settings")
+}
+
+/// One-time letterhead / bank / closing block for sales quotation print design
+model QuotationSetting {
+  id        String  @id @default(uuid())
+  scopeKey  String  @unique @map("scope_key")
+  companyId String? @map("company_id")
+  userId    String  @map("user_id")
+
+  companyName    String @default("") @map("company_name")
+  companyAddress String @default("") @map("company_address")
+  phonePrimary   String @default("") @map("phone_primary")
+  phoneSecondary String @default("") @map("phone_secondary")
+  phoneTertiary  String @default("") @map("phone_tertiary")
+  faxNumber      String @default("") @map("fax_number")
+  emailPrimary   String @default("") @map("email_primary")
+  emailSecondary String @default("") @map("email_secondary")
+  website        String @default("")
+  logo           String @default("")
+
+  bankName      String @default("") @map("bank_name")
+  accountTitle  String @default("") @map("account_title")
+  accountNumber String @default("") @map("account_number")
+  gstNumber     String @default("") @map("gst_number")
+  ntnNumber     String @default("") @map("ntn_number")
+  gstNote       String @default("GST will be added on Actual Amount") @map("gst_note")
+
+  openingTextDefault String @default("Good Day, Refer to your e-mail We are pleased to offer our best competitive prices of the following.") @map("opening_text_default")
+  validityDefault    String @default("07 Days") @map("validity_default")
+  deliveryDefault    String @default("01 Week (Ex. Works)") @map("delivery_default")
+  advanceDefault     String @default("80% Advance & 20% Before Delivery") @map("advance_default")
+  exclusionsDefault  String @default("All Civil, Electrical & Plumbing works") @map("exclusions_default")
+  warrantyDefault    String @default("") @map("warranty_default")
+
+  closingFor      String @default("") @map("closing_for")
+  signatoryName   String @default("") @map("signatory_name")
+  signatoryTitle  String @default("") @map("signatory_title")
+  signatoryCell   String @default("") @map("signatory_cell")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  company Company? @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  user    User     @relation("QuotationSettingOwner", fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([companyId])
+  @@index([userId])
+  @@map("quotation_settings")
 }
 
 // ============================================================
@@ -5260,6 +5310,11 @@ model QuotationItem {
   productId   String  @map("product_id")
   productName String  @map("product_name")
   sku         String
+  /// Tag / location label shown on letter quotation (e.g. Fan Tag)
+  itemTag     String  @default("") @map("item_tag")
+  /// Long description / type text for letter layout
+  description String  @default("") @map("description")
+  unit        String  @default("Pcs")
   quantity    Int
   unitPrice   Float   @map("unit_price")
   discount    Float   @default(0)
@@ -5302,6 +5357,18 @@ model Quotation {
 
   notes           String? @map("notes")
   termsConditions String? @map("terms_conditions")
+
+  /// Letter-style quotation fields (per document)
+  referenceNo   String @default("") @map("reference_no")
+  attentionOf   String @default("") @map("attention_of")
+  subject       String @default("") @map("subject")
+  openingText   String @default("") @map("opening_text")
+  validityText  String @default("") @map("validity_text")
+  deliveryTerms String @default("") @map("delivery_terms")
+  advanceTerms  String @default("") @map("advance_terms")
+  exclusions    String @default("") @map("exclusions")
+  warranty      String @default("") @map("warranty")
+  gstNote       String @default("") @map("gst_note")
 
   sentAt           DateTime? @map("sent_at")
   acceptedAt       DateTime? @map("accepted_at")

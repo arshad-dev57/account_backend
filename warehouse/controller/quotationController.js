@@ -61,6 +61,9 @@ async function buildPricedQuotationItems({
       productId: product.id,
       productName: product.name,
       sku: product.sku,
+      itemTag: item.itemTag || '',
+      description: item.description || product.name || '',
+      unit: item.unit || priced.unitName || 'Pcs',
       quantity: item.quantity,
       unitPrice: priced.unitPrice,
       discount: priced.discount,
@@ -110,7 +113,30 @@ const createQuotation = async (req, res) => {
       termsConditions,
       status,
       locationId,
+      referenceNo,
+      attentionOf,
+      subject,
+      openingText,
+      validityText,
+      deliveryTerms,
+      advanceTerms,
+      exclusions,
+      warranty,
+      gstNote,
     } = req.body;
+
+    const letterFields = {
+      referenceNo: referenceNo || '',
+      attentionOf: attentionOf || '',
+      subject: subject || '',
+      openingText: openingText || '',
+      validityText: validityText || '',
+      deliveryTerms: deliveryTerms || '',
+      advanceTerms: advanceTerms || '',
+      exclusions: exclusions || '',
+      warranty: warranty || '',
+      gstNote: gstNote || '',
+    };
 
     // ─── Validation ──────────────────────────────────────
     const hasMultipleCustomers = Array.isArray(customers) && customers.length > 0;
@@ -196,6 +222,7 @@ const createQuotation = async (req, res) => {
           createdBy: userId,
           companyId: companyId,
           locationId: resolvedLocationId,
+          ...letterFields,
         };
 
         const created = await Quotation.create(qData);
@@ -262,6 +289,7 @@ const createQuotation = async (req, res) => {
       createdBy: userId,
       companyId: companyId,
       locationId: resolvedLocationId,
+      ...letterFields,
     };
 
     const quotation = await Quotation.create(quotationData);
@@ -512,7 +540,17 @@ const updateQuotation = async (req, res) => {
       items,
       notes,
       termsConditions,
-      status
+      status,
+      referenceNo,
+      attentionOf,
+      subject,
+      openingText,
+      validityText,
+      deliveryTerms,
+      advanceTerms,
+      exclusions,
+      warranty,
+      gstNote,
     } = req.body;
 
     // ─── Check if quotation exists ──────────────────────
@@ -555,6 +593,16 @@ const updateQuotation = async (req, res) => {
     if (notes !== undefined) updateData.notes = notes;
     if (termsConditions !== undefined) updateData.termsConditions = termsConditions;
     if (status) updateData.status = status;
+    if (referenceNo !== undefined) updateData.referenceNo = referenceNo;
+    if (attentionOf !== undefined) updateData.attentionOf = attentionOf;
+    if (subject !== undefined) updateData.subject = subject;
+    if (openingText !== undefined) updateData.openingText = openingText;
+    if (validityText !== undefined) updateData.validityText = validityText;
+    if (deliveryTerms !== undefined) updateData.deliveryTerms = deliveryTerms;
+    if (advanceTerms !== undefined) updateData.advanceTerms = advanceTerms;
+    if (exclusions !== undefined) updateData.exclusions = exclusions;
+    if (warranty !== undefined) updateData.warranty = warranty;
+    if (gstNote !== undefined) updateData.gstNote = gstNote;
 
     // ─── Process items if provided (authoritative pricing) ─
     let pricingMeta = null;
