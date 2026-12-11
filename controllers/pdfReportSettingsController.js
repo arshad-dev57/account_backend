@@ -87,6 +87,9 @@ function serialize(row) {
     return {
       companyName: '',
       companyAddress: '',
+      companyPhone: '',
+      strn: '',
+      ntn: '',
       logo: '',
       signature: '',
       showLogo: true,
@@ -94,12 +97,14 @@ function serialize(row) {
       showCompanyName: true,
       showAddress: true,
       showPageNumbers: true,
+      fbrEnabled: false,
       layout: 'classic',
       logoPosition: 'left',
       headerSubtitle: '',
       footerText: 'Confidential - For Internal Use Only',
       accentColor: '#014582',
-      signatureLabel: 'Authorized Signature'
+      signatureLabel: 'Authorized Signature',
+      fbrTestingNumber: ''
     };
   }
 
@@ -107,6 +112,9 @@ function serialize(row) {
     id: row.id,
     companyName: row.companyName || '',
     companyAddress: row.companyAddress || '',
+    companyPhone: row.companyPhone || '',
+    strn: row.strn || '',
+    ntn: row.ntn || '',
     logo: row.logo || '',
     signature: row.signature || '',
     showLogo: row.showLogo !== false,
@@ -114,12 +122,14 @@ function serialize(row) {
     showCompanyName: row.showCompanyName !== false,
     showAddress: row.showAddress !== false,
     showPageNumbers: row.showPageNumbers !== false,
+    fbrEnabled: row.fbrEnabled === true,
     layout: row.layout || 'classic',
     logoPosition: row.logoPosition || 'left',
     headerSubtitle: row.headerSubtitle || '',
     footerText: row.footerText || 'Confidential - For Internal Use Only',
     accentColor: row.accentColor || '#014582',
     signatureLabel: row.signatureLabel || 'Authorized Signature',
+    fbrTestingNumber: row.fbrTestingNumber || '',
     updatedAt: row.updatedAt
   };
 }
@@ -228,6 +238,13 @@ exports.updatePdfReportSettings = async (req, res) => {
         body.companyAddress !== undefined
           ? String(body.companyAddress)
           : existing?.companyAddress || '',
+      companyPhone:
+        body.companyPhone !== undefined
+          ? String(body.companyPhone)
+          : existing?.companyPhone || '',
+      strn:
+        body.strn !== undefined ? String(body.strn) : existing?.strn || '',
+      ntn: body.ntn !== undefined ? String(body.ntn) : existing?.ntn || '',
       logo: logo || existing?.logo || '',
       signature: signature || existing?.signature || '',
       showLogo: parseBool(body.showLogo, existing?.showLogo ?? true),
@@ -244,6 +261,7 @@ exports.updatePdfReportSettings = async (req, res) => {
         body.showPageNumbers,
         existing?.showPageNumbers ?? true
       ),
+      fbrEnabled: parseBool(body.fbrEnabled, existing?.fbrEnabled ?? false),
       layout: normalizeLayout(body.layout, existing?.layout || 'classic'),
       logoPosition: normalizePosition(
         body.logoPosition,
@@ -264,7 +282,11 @@ exports.updatePdfReportSettings = async (req, res) => {
       signatureLabel:
         body.signatureLabel !== undefined
           ? String(body.signatureLabel)
-          : existing?.signatureLabel || 'Authorized Signature'
+          : existing?.signatureLabel || 'Authorized Signature',
+      fbrTestingNumber:
+        body.fbrTestingNumber !== undefined
+          ? String(body.fbrTestingNumber)
+          : existing?.fbrTestingNumber || ''
     };
 
     const row = await pdfSettingsDelegate().upsert({

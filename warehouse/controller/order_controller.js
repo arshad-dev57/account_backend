@@ -951,36 +951,39 @@ const getOrderById = async (req, res) => {
   try {
     const userId = req.user.id;
     const companyId = (req.method === 'GET' || req.method === 'HEAD') ? (req.companyIdFilter ?? req.user.companyId) : req.user.companyId;
+    const orderDetailInclude = {
+      items: {
+        include: {
+          product: {
+            select: { id: true, name: true, sku: true, hsCode: true }
+          }
+        }
+      },
+      customer: true,
+      creator: {
+        select: { id: true, firstName: true, lastName: true, email: true }
+      },
+      picker: {
+        select: { id: true, firstName: true, lastName: true }
+      },
+      packer: {
+        select: { id: true, firstName: true, lastName: true }
+      },
+      shipper: {
+        select: { id: true, firstName: true, lastName: true }
+      },
+      updater: {
+        select: { id: true, firstName: true, lastName: true, email: true }
+      }
+    };
+
     const order = await prisma.order.findFirst({
       where: {
         id: req.params.id,
         companyId: companyId,
         isActive: true
       },
-      include: {
-        items: {
-          include: {
-            product: {
-              select: { id: true, name: true, sku: true }
-            }
-          }
-        },
-        creator: {
-          select: { id: true, firstName: true, lastName: true, email: true }
-        },
-        picker: {
-          select: { id: true, firstName: true, lastName: true }
-        },
-        packer: {
-          select: { id: true, firstName: true, lastName: true }
-        },
-        shipper: {
-          select: { id: true, firstName: true, lastName: true }
-        },
-        updater: {
-          select: { id: true, firstName: true, lastName: true, email: true }
-        }
-      }
+      include: orderDetailInclude
     });
 
     if (!order) {
@@ -990,30 +993,7 @@ const getOrderById = async (req, res) => {
     await Order.syncFromInvoices(order.id);
     const synced = await prisma.order.findFirst({
       where: { id: order.id },
-      include: {
-        items: {
-          include: {
-            product: {
-              select: { id: true, name: true, sku: true }
-            }
-          }
-        },
-        creator: {
-          select: { id: true, firstName: true, lastName: true, email: true }
-        },
-        picker: {
-          select: { id: true, firstName: true, lastName: true }
-        },
-        packer: {
-          select: { id: true, firstName: true, lastName: true }
-        },
-        shipper: {
-          select: { id: true, firstName: true, lastName: true }
-        },
-        updater: {
-          select: { id: true, firstName: true, lastName: true, email: true }
-        }
-      }
+      include: orderDetailInclude
     });
 
     res.status(200).json({ success: true, data: synced || order });

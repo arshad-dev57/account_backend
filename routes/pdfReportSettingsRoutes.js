@@ -13,7 +13,11 @@ const {
 // must never require CLOUDINARY_* env vars.
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 5 * 1024 * 1024 },
+  limits: {
+    fileSize: 5 * 1024 * 1024,
+    // Drawn signatures / logos are often sent as data: URLs in text fields
+    fieldSize: 12 * 1024 * 1024,
+  },
 });
 
 router.use(protect);

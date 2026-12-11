@@ -2192,6 +2192,9 @@ model PdfReportSetting {
 
   companyName    String @default("") @map("company_name")
   companyAddress String @default("") @map("company_address")
+  companyPhone   String @default("") @map("company_phone")
+  strn           String @default("")
+  ntn            String @default("")
   logo           String @default("")
   signature      String @default("")
 
@@ -2200,13 +2203,15 @@ model PdfReportSetting {
   showCompanyName Boolean @default(true) @map("show_company_name")
   showAddress     Boolean @default(true) @map("show_address")
   showPageNumbers Boolean @default(true) @map("show_page_numbers")
+  fbrEnabled      Boolean @default(false) @map("fbr_enabled")
 
-  layout         String @default("classic")
-  logoPosition   String @default("left") @map("logo_position")
-  headerSubtitle String @default("") @map("header_subtitle")
-  footerText     String @default("Confidential - For Internal Use Only") @map("footer_text")
-  accentColor    String @default("#014582") @map("accent_color")
-  signatureLabel String @default("Authorized Signature") @map("signature_label")
+  layout           String @default("classic")
+  logoPosition     String @default("left") @map("logo_position")
+  headerSubtitle   String @default("") @map("header_subtitle")
+  footerText       String @default("Confidential - For Internal Use Only") @map("footer_text")
+  accentColor      String @default("#014582") @map("accent_color")
+  signatureLabel   String @default("Authorized Signature") @map("signature_label")
+  fbrTestingNumber String @default("") @map("fbr_testing_number")
 
   createdAt DateTime @default(now()) @map("created_at")
   updatedAt DateTime @updatedAt @map("updated_at")

@@ -241,6 +241,7 @@ class OrderModel {
             }
           }
         },
+        customer: true,
         creator: {
           select: { id: true, firstName: true, lastName: true, email: true }
         },

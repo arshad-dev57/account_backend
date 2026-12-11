@@ -801,43 +801,19 @@ exports.login = async (req, res) => {
       });
     }
 
-    console.log('🔒 [login] Checking account lock status...');
-    if (user.isLocked()) {
-      const remainingMinutes = Math.ceil((new Date(user.lockUntil) - Date.now()) / (1000 * 60));
-      console.log('❌ [login] Account locked:', remainingMinutes, 'minutes remaining');
-      return res.status(403).json({
-        success: false,
-        message: `Account temporarily locked. Try again in ${remainingMinutes} minute${remainingMinutes === 1 ? '' : 's'}.`
-      });
-    }
-
     console.log('🔐 [login] Verifying password...');
     const isPasswordMatch = await user.matchPassword(password);
 
     if (!isPasswordMatch) {
       console.log('❌ [login] Password does not match');
-      user.failedLoginAttempts += 1;
-
-      if (user.failedLoginAttempts >= 5) {
-        user.lockUntil = new Date(Date.now() + 10 * 60 * 1000);
-        await user.save();
-        console.log('❌ [login] Account locked due to too many attempts');
-        return res.status(403).json({
-          success: false,
-          message: 'Too many failed attempts. Account locked for 10 minutes.'
-        });
-      }
-
-      const attemptsLeft = 5 - user.failedLoginAttempts;
-      await user.save();
-      console.log('❌ [login] Invalid password, attempts left:', attemptsLeft);
       return res.status(401).json({
         success: false,
-        message: `Invalid credentials. ${attemptsLeft} attempt${attemptsLeft === 1 ? '' : 's'} remaining before lockout.`
+        message: 'Invalid credentials.'
       });
     }
 
     console.log('✅ [login] Password verified successfully');
+    // Clear any legacy lock state from older builds
     user.failedLoginAttempts = 0;
     user.lockUntil = null;
 
@@ -1056,14 +1032,6 @@ exports.resendLoginOTP = async (req, res) => {
         success: false,
         code: companyBlock.code,
         message: companyBlock.message,
-      });
-    }
-
-    if (user.isLocked()) {
-      const remainingMinutes = Math.ceil((new Date(user.lockUntil) - Date.now()) / (1000 * 60));
-      return res.status(403).json({
-        success: false,
-        message: `Account temporarily locked. Try again in ${remainingMinutes} minute${remainingMinutes === 1 ? '' : 's'}.`,
       });
     }
 

@@ -220,9 +220,9 @@ class User {
     return new Date() > new Date(this.subscription.trialEndDate);
   }
 
-  // Check if account is locked
+  // Login lockout disabled — always allow login attempts
   isLocked() {
-    return this.lockUntil && new Date(this.lockUntil) > new Date();
+    return false;
   }
 
   // Check if user has active subscription
