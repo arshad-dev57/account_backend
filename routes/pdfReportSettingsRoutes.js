@@ -2,12 +2,19 @@
 
 const express = require('express');
 const router = express.Router();
+const multer = require('multer');
 const { protect } = require('../middleware/authMiddleware');
-const { upload } = require('../config/cloudinary');
 const {
   getPdfReportSettings,
-  updatePdfReportSettings
+  updatePdfReportSettings,
 } = require('../controllers/pdfReportSettingsController');
+
+// Memory storage — Cloudinary is optional. Text-only saves (layout, etc.)
+// must never require CLOUDINARY_* env vars.
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024 },
+});
 
 router.use(protect);
 

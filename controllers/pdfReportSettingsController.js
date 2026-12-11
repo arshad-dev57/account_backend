@@ -13,6 +13,42 @@ function pdfSettingsDelegate() {
   return delegate;
 }
 
+function cloudinaryConfigured() {
+  return Boolean(
+    process.env.CLOUDINARY_CLOUD_NAME &&
+      process.env.CLOUDINARY_API_KEY &&
+      process.env.CLOUDINARY_API_SECRET
+  );
+}
+
+/** Upload a multer memory file to Cloudinary, or store as a data URL when Cloudinary is not configured. */
+async function resolveUploadedAsset(file, folder) {
+  if (!file) return null;
+
+  // Legacy CloudinaryStorage path (URL string already on disk/cloud)
+  if (file.path && String(file.path).startsWith('http')) {
+    return String(file.path);
+  }
+
+  if (cloudinaryConfigured() && file.buffer) {
+    const { cloudinary } = require('../config/cloudinary');
+    const dataUri = `data:${file.mimetype || 'image/png'};base64,${file.buffer.toString('base64')}`;
+    const uploaded = await cloudinary.uploader.upload(dataUri, {
+      folder: folder || 'pdf-report-settings',
+      resource_type: 'image',
+    });
+    return uploaded.secure_url || uploaded.url;
+  }
+
+  // Local / no Cloudinary: persist as data URL so logo still works in PDF preview + print
+  if (file.buffer) {
+    const mime = file.mimetype || 'image/png';
+    return `data:${mime};base64,${file.buffer.toString('base64')}`;
+  }
+
+  return null;
+}
+
 function parseBool(value, fallback = true) {
   if (value === undefined || value === null || value === '') return fallback;
   if (typeof value === 'boolean') return value;
@@ -154,12 +190,25 @@ exports.updatePdfReportSettings = async (req, res) => {
     let logo = body.logo;
     let signature = body.signature;
 
+    // Ignore non-URL string "logo"/"signature" form fields that are not real URLs
+    // (e.g. empty strings). Keep http(s) and data: URLs.
+    const keepAsset = (value) => {
+      if (!value || typeof value !== 'string') return '';
+      const v = value.trim();
+      if (v.startsWith('http://') || v.startsWith('https://') || v.startsWith('data:')) return v;
+      return '';
+    };
+    logo = keepAsset(logo);
+    signature = keepAsset(signature);
+
     if (req.files) {
       if (req.files.logo && req.files.logo[0]) {
-        logo = req.files.logo[0].path;
+        logo = (await resolveUploadedAsset(req.files.logo[0], 'pdf-report-settings/logo')) || logo;
       }
       if (req.files.signature && req.files.signature[0]) {
-        signature = req.files.signature[0].path;
+        signature =
+          (await resolveUploadedAsset(req.files.signature[0], 'pdf-report-settings/signature')) ||
+          signature;
       }
     }
 
