@@ -259,7 +259,7 @@ const getPayments = async (req, res) => {
       supplierId,
       fromDate,
       toDate,
-      sortBy = 'paymentDate',
+      sortBy = 'createdAt',
       sortOrder = 'desc'
     } = req.query;
 
@@ -295,7 +295,20 @@ const getPayments = async (req, res) => {
     const pageNum = parseInt(page);
     const limitNum = parseInt(limit);
     const skip = (pageNum - 1) * limitNum;
-    const orderBy = { [sortBy]: sortOrder === 'asc' ? 'asc' : 'desc' };
+    const dir = sortOrder === 'asc' ? 'asc' : 'desc';
+    const allowedSort = new Set([
+      'createdAt',
+      'paymentDate',
+      'paymentNumber',
+      'supplierName',
+      'amount',
+      'paymentMethod',
+    ]);
+    const sortField = allowedSort.has(String(sortBy)) ? String(sortBy) : 'createdAt';
+    const orderBy =
+      sortField === 'createdAt'
+        ? { createdAt: dir }
+        : [{ [sortField]: dir }, { createdAt: 'desc' }];
 
     const [payments, total, stats] = await Promise.all([
       PurchasePaymentMake.findAll(filter, { skip, take: limitNum, orderBy }),

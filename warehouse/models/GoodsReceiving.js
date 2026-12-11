@@ -776,7 +776,7 @@ class GoodsReceivingModel {
   // GET ALL GOODS RECEIVINGS WITH FILTERS
   // ============================================================
   static async findAll(filter = {}, options = {}) {
-    const { skip, take, orderBy = { receivingDate: 'desc' } } = options;
+    const { skip, take, orderBy = { createdAt: 'desc' } } = options;
 
     // ✅ FIXED: Map userId to createdBy if present
     const cleanFilter = { ...filter };

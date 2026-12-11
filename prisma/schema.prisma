@@ -5768,6 +5768,22 @@ model PurchaseInvoice {
   installmentFrequency  String? @map("installment_frequency")
   installmentAmount     Float?  @map("installment_amount")
 
+  /// Source = created from GRN/PO, Manual = supplier + items entered directly
+  invoiceType         String    @default("Source") @map("invoice_type")
+  supplierAddress     String?   @map("supplier_address")
+  supplierTaxNumber   String?   @map("supplier_tax_number")
+  supplierInvoiceDate DateTime? @map("supplier_invoice_date")
+  referenceNo         String?   @map("reference_no")
+  billingAddress      String?   @map("billing_address")
+  deliveryAddress     String?   @map("delivery_address")
+  shippingMethod      String?   @map("shipping_method")
+  deliveryTerms       String?   @map("delivery_terms")
+  shippingCharges     Float     @default(0) @map("shipping_charges")
+  otherCharges        Float     @default(0) @map("other_charges")
+  roundOff            Float     @default(0) @map("round_off")
+  termsConditions     String?   @map("terms_conditions")
+  internalNotes       String?   @map("internal_notes")
+
   createdAt DateTime @default(now()) @map("created_at")
   updatedAt DateTime @updatedAt @map("updated_at")
 

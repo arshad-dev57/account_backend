@@ -23,6 +23,109 @@ async function findAPAccount(tx, companyId) {
   return findApAccount(companyId, tx);
 }
 
+const ACTIVE_INVOICE_STATUSES = ['Draft', 'Posted', 'Partially Paid', 'Paid'];
+
+function collectGrnPurchaseOrderIds(grn) {
+  const ids = new Set();
+  if (grn?.purchaseOrderId) ids.add(grn.purchaseOrderId);
+  for (const link of grn?.purchaseOrders || []) {
+    if (link?.purchaseOrderId) ids.add(link.purchaseOrderId);
+  }
+  for (const item of grn?.items || []) {
+    if (item?.purchaseOrderId) ids.add(item.purchaseOrderId);
+  }
+  return [...ids];
+}
+
+function summarizeLinkedInvoice(invoice) {
+  if (!invoice) return null;
+  return {
+    id: invoice.id,
+    invoiceNumber: invoice.invoiceNumber,
+    grandTotal: invoice.grandTotal,
+    invoiceStatus: invoice.invoiceStatus,
+    paymentStatus: invoice.paymentStatus,
+    invoiceDate: invoice.invoiceDate,
+  };
+}
+
+function resolveLinkedInvoiceForGrn(grn, invoicesByPoId = {}) {
+  const fromDirect = (grn.purchaseInvoices || []).find(
+    (inv) =>
+      inv &&
+      inv.isActive !== false &&
+      inv.isDeleted !== true &&
+      inv.invoiceStatus !== 'Cancelled'
+  );
+  if (fromDirect) return fromDirect;
+
+  const fromSources = (grn.invoiceSources || [])
+    .map((source) => source?.invoice)
+    .find(
+      (inv) =>
+        inv &&
+        inv.isActive !== false &&
+        inv.isDeleted !== true &&
+        ACTIVE_INVOICE_STATUSES.includes(inv.invoiceStatus)
+    );
+  if (fromSources) return fromSources;
+
+  for (const poId of collectGrnPurchaseOrderIds(grn)) {
+    const match = (invoicesByPoId[poId] || [])[0];
+    if (match) return match;
+  }
+
+  return null;
+}
+
+async function loadInvoicesByPurchaseOrderIds(
+  companyId,
+  purchaseOrderIds,
+  invoiceStatuses = ACTIVE_INVOICE_STATUSES
+) {
+  const invoicesByPoId = {};
+  const poIds = [...new Set((purchaseOrderIds || []).filter(Boolean))];
+  if (!poIds.length) return invoicesByPoId;
+
+  const invoices = await prisma.purchaseInvoice.findMany({
+    where: {
+      companyId,
+      isActive: true,
+      isDeleted: false,
+      invoiceStatus: { in: invoiceStatuses },
+      OR: [
+        { purchaseOrderId: { in: poIds } },
+        { sources: { some: { purchaseOrderId: { in: poIds } } } },
+      ],
+    },
+    include: {
+      sources: {
+        where: { purchaseOrderId: { in: poIds } },
+        select: { purchaseOrderId: true },
+      },
+    },
+    orderBy: { createdAt: 'desc' },
+  });
+
+  for (const inv of invoices) {
+    const linkedPoIds = new Set();
+    if (inv.purchaseOrderId && poIds.includes(inv.purchaseOrderId)) {
+      linkedPoIds.add(inv.purchaseOrderId);
+    }
+    for (const source of inv.sources || []) {
+      if (source.purchaseOrderId) linkedPoIds.add(source.purchaseOrderId);
+    }
+    for (const poId of linkedPoIds) {
+      if (!invoicesByPoId[poId]) invoicesByPoId[poId] = [];
+      if (!invoicesByPoId[poId].some((existing) => existing.id === inv.id)) {
+        invoicesByPoId[poId].push(inv);
+      }
+    }
+  }
+
+  return invoicesByPoId;
+}
+
 async function findOrCreateAPAccount(tx, companyId, userId) {
   return getOrCreateApAccount(userId, companyId, tx);
 }
@@ -152,6 +255,7 @@ class PurchaseReturnModel {
         },
         supplier: true,
         purchaseOrder: true,
+        purchaseOrders: true,
         purchaseInvoices: {
           where: {
             isActive: true,
@@ -194,8 +298,13 @@ class PurchaseReturnModel {
       returnMap[key] = (returnMap[key] || 0) + (item._sum.returnQuantity || 0);
     });
 
-    // Find linked invoice if exists
-    const linkedInvoice = grn.purchaseInvoices[0] || grn.invoiceSources[0]?.invoice || null;
+    // Resolve invoice via GRN FK, invoice sources, or same PO (PO-only invoices)
+    const invoicesByPoId = await loadInvoicesByPurchaseOrderIds(
+      companyId,
+      collectGrnPurchaseOrderIds(grn),
+      ['Posted', 'Partially Paid', 'Paid']
+    );
+    const linkedInvoice = resolveLinkedInvoiceForGrn(grn, invoicesByPoId);
 
     const products = grn.items.map(item => {
       const previouslyReturned = returnMap[item.id] !== undefined 
@@ -282,16 +391,31 @@ class PurchaseReturnModel {
         },
         supplier: true,
         purchaseOrder: true,
+        purchaseOrders: true,
         location: true,
         purchaseInvoices: {
           where: {
             isActive: true,
             isDeleted: false,
-            invoiceStatus: { in: ['Draft', 'Posted', 'Partially Paid', 'Paid'] }
+            invoiceStatus: { in: ACTIVE_INVOICE_STATUSES }
+          }
+        },
+        invoiceSources: {
+          include: {
+            invoice: true
           }
         }
       }
     });
+
+    const allPoIds = [
+      ...new Set(grns.flatMap((grn) => collectGrnPurchaseOrderIds(grn))),
+    ];
+    const invoicesByPoId = await loadInvoicesByPurchaseOrderIds(
+      companyId,
+      allPoIds,
+      ACTIVE_INVOICE_STATUSES
+    );
 
     return grns.map(grn => {
       let totalAmount = 0;
@@ -325,7 +449,7 @@ class PurchaseReturnModel {
         };
       });
 
-      const linkedInvoice = (grn.purchaseInvoices || [])[0] || null;
+      const linkedInvoice = resolveLinkedInvoiceForGrn(grn, invoicesByPoId);
 
       const poNumbersCombined = grn.purchaseOrderNumbers || grn.purchaseOrderNumber || grn.purchaseOrder?.orderNumber || '';
 
@@ -346,14 +470,7 @@ class PurchaseReturnModel {
         totalReceivedQty: totalReceivedQty,
         totalReturnedQty: totalReturnedQty,
         totalAvailableReturnQty: totalAvailableReturnQty,
-        linkedInvoice: linkedInvoice ? {
-          id: linkedInvoice.id,
-          invoiceNumber: linkedInvoice.invoiceNumber,
-          grandTotal: linkedInvoice.grandTotal,
-          invoiceStatus: linkedInvoice.invoiceStatus,
-          paymentStatus: linkedInvoice.paymentStatus,
-          invoiceDate: linkedInvoice.invoiceDate
-        } : null,
+        linkedInvoice: summarizeLinkedInvoice(linkedInvoice),
         purchaseInvoices: grn.purchaseInvoices || [],
         items: itemsSummary
       };
@@ -770,11 +887,10 @@ class PurchaseReturnModel {
       );
 
       if (purchaseReturn.status === 'Processed') {
-        if (stockAlreadyApplied) {
-          throw new Error('Purchase return already processed');
+        // Idempotent: already processed with stock applied — return as-is (no error)
+        if (!stockAlreadyApplied) {
+          await applyPurchaseReturnStockOut(tx, purchaseReturn, userId, companyId);
         }
-
-        await applyPurchaseReturnStockOut(tx, purchaseReturn, userId, companyId);
 
         return await tx.purchaseReturn.findFirst({
           where: { id },
@@ -1082,6 +1198,57 @@ class PurchaseReturnModel {
     });
   }
 
+  static async enrichReturnActionFlags(returns, companyId) {
+    const list = (Array.isArray(returns) ? returns : [returns]).filter(Boolean);
+    if (!list.length) return Array.isArray(returns) ? [] : null;
+
+    const processedRefs = list
+      .filter((r) => r.status === 'Processed')
+      .map((r) => r.returnNumber)
+      .filter(Boolean);
+
+    const movementCountByRef = {};
+    if (processedRefs.length && companyId) {
+      const grouped = await prisma.stockMovement.groupBy({
+        by: ['reference'],
+        where: {
+          companyId,
+          type: 'Purchase Return',
+          reference: { in: processedRefs },
+          locationId: { not: null },
+        },
+        _count: { _all: true },
+      });
+      for (const row of grouped) {
+        movementCountByRef[row.reference] = row._count._all;
+      }
+    }
+
+    const enriched = list.map((r) => {
+      const itemsWithQty = (r.items || []).filter(
+        (item) => Math.round(Number(item.returnQuantity) || 0) > 0
+      ).length;
+      const stockApplied =
+        itemsWithQty === 0 ||
+        (movementCountByRef[r.returnNumber] || 0) >= itemsWithQty;
+      const needsStockSync =
+        r.status === 'Processed' && itemsWithQty > 0 && !stockApplied;
+
+      return {
+        ...r,
+        needsStockSync,
+        stockApplied: r.status === 'Processed' ? stockApplied : false,
+        canProcess: r.status === 'Draft',
+        canCancel: r.status === 'Draft' || r.status === 'Processed',
+        canDelete: r.status === 'Draft' || r.status === 'Cancelled',
+        canPrint: true,
+        totalItems: (r.items || []).length,
+      };
+    });
+
+    return Array.isArray(returns) ? enriched : enriched[0];
+  }
+
   // ============================================================
   // GET ALL RETURNS WITH FILTERS - ✅ FIXED
   // ============================================================
@@ -1095,7 +1262,7 @@ class PurchaseReturnModel {
       delete cleanFilter.userId;
     }
 
-    return await prisma.purchaseReturn.findMany({
+    const returns = await prisma.purchaseReturn.findMany({
       where: {
         ...cleanFilter,
         isActive: true,
@@ -1120,6 +1287,12 @@ class PurchaseReturnModel {
         }
       }
     });
+
+    const companyId =
+      cleanFilter.companyId ||
+      returns.find((r) => r.companyId)?.companyId ||
+      null;
+    return this.enrichReturnActionFlags(returns, companyId);
   }
 
   // ============================================================

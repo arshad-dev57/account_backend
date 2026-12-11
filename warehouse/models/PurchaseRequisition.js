@@ -160,6 +160,8 @@ class PurchaseRequisitionModel {
       search,
       page = 1,
       limit = 20,
+      sortBy = 'createdAt',
+      sortOrder = 'desc',
     } = filters;
 
     const where = {
@@ -180,6 +182,22 @@ class PurchaseRequisitionModel {
         : {}),
     };
 
+    const dir = sortOrder === 'asc' ? 'asc' : 'desc';
+    const allowedSort = new Set([
+      'createdAt',
+      'requisitionNumber',
+      'requiredDate',
+      'status',
+      'priority',
+      'title',
+    ]);
+    const sortField = allowedSort.has(String(sortBy)) ? String(sortBy) : 'createdAt';
+    // Newest first; createdAt as tie-breaker when sorting by other fields
+    const orderBy =
+      sortField === 'createdAt'
+        ? [{ createdAt: dir }, { requisitionNumber: 'desc' }]
+        : [{ [sortField]: dir }, { createdAt: 'desc' }];
+
     const [rows, total] = await Promise.all([
       prisma.purchaseRequisition.findMany({
         where,
@@ -194,7 +212,7 @@ class PurchaseRequisitionModel {
             select: { id: true, orderNumber: true, status: true },
           },
         },
-        orderBy: { createdAt: 'desc' },
+        orderBy,
         skip: (Number(page) - 1) * Number(limit),
         take: Number(limit),
       }),

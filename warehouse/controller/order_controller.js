@@ -579,7 +579,7 @@ const getSalesOrders = async (req, res) => {
       customerId,
       fromDate,
       toDate,
-      sortBy = 'orderDate',
+      sortBy = 'createdAt',
       sortOrder = 'desc',
       locationId,
     } = req.query;
@@ -621,7 +621,21 @@ const getSalesOrders = async (req, res) => {
     const pageNum = parseInt(page);
     const limitNum = parseInt(limit);
     const skip = (pageNum - 1) * limitNum;
-    const orderBy = { [sortBy]: sortOrder === 'asc' ? 'asc' : 'desc' };
+    const dir = sortOrder === 'asc' ? 'asc' : 'desc';
+    const allowedSort = new Set([
+      'createdAt',
+      'orderDate',
+      'orderNumber',
+      'customerName',
+      'orderStatus',
+      'paymentStatus',
+      'grandTotal',
+    ]);
+    const sortField = allowedSort.has(String(sortBy)) ? String(sortBy) : 'createdAt';
+    const orderBy =
+      sortField === 'createdAt'
+        ? { createdAt: dir }
+        : [{ [sortField]: dir }, { createdAt: 'desc' }];
 
     const [orders, total] = await Promise.all([
       Order.findSalesOrders(filter, { skip, take: limitNum, orderBy }),

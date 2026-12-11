@@ -691,7 +691,7 @@ class SalesPaymentReceivedModel {
   // GET ALL PAYMENTS WITH FILTERS
   // ============================================================
   static async findAll(filter = {}, options = {}) {
-    const { skip, take, orderBy = { paymentDate: 'desc' } } = options;
+    const { skip, take, orderBy = { createdAt: 'desc' } } = options;
 
     const payments = await prisma.salesPaymentReceived.findMany({
       where: {

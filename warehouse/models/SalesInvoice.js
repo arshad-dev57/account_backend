@@ -1304,7 +1304,7 @@ class SalesInvoiceModel {
   // GET ALL INVOICES WITH FILTERS
   // ============================================================
   static async findAll(filter = {}, options = {}) {
-    const { skip, take, orderBy = { invoiceDate: 'desc' } } = options;
+    const { skip, take, orderBy = { createdAt: 'desc' } } = options;
     return await prisma.salesInvoice.findMany({
       where: { ...filter, isActive: true, isDeleted: false },
       skip,

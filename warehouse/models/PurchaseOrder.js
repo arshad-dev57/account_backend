@@ -453,7 +453,7 @@ class PurchaseOrderModel {
   // GET ALL PURCHASE ORDERS WITH FILTERS
   // ============================================================
   static async findAll(filter = {}, options = {}) {
-    const { skip, take, orderBy = { orderDate: 'desc' } } = options;
+    const { skip, take, orderBy = { createdAt: 'desc' } } = options;
     
     // ✅ FIXED: Map userId to createdBy if present
     const cleanFilter = { ...filter };

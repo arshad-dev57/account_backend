@@ -270,6 +270,10 @@ const createDraftReturn = async (req, res) => {
       userId,
       companyId
     );
+    const enriched = await PurchaseReturnModel.enrichReturnActionFlags(
+      processedReturn,
+      companyId
+    );
 
     console.log('✅ [createDraftReturn] Return processed successfully');
     console.log(`✅ [createDraftReturn] Return Number: ${processedReturn.returnNumber}`);
@@ -278,7 +282,7 @@ const createDraftReturn = async (req, res) => {
     res.status(201).json({
       success: true,
       message: 'Purchase return created successfully',
-      data: processedReturn
+      data: enriched
     });
   } catch (error) {
     console.error('❌ [createDraftReturn] Error:', error);
@@ -333,6 +337,10 @@ const processReturn = async (req, res) => {
     // ✅ FIXED: Pass companyId
     const wasProcessed = purchaseReturn.status === 'Processed';
     const processedReturn = await PurchaseReturnModel.processReturn(id, userId, companyId);
+    const enriched = await PurchaseReturnModel.enrichReturnActionFlags(
+      processedReturn,
+      companyId
+    );
 
     console.log('✅ [processReturn] Return processed successfully');
     console.log(`✅ [processReturn] Return Number: ${processedReturn.returnNumber}`);
@@ -341,9 +349,11 @@ const processReturn = async (req, res) => {
     res.status(200).json({
       success: true,
       message: wasProcessed
-        ? 'Purchase return stock reconciled successfully'
+        ? enriched?.needsStockSync
+          ? 'Purchase return stock reconciled successfully'
+          : 'Purchase return inventory is already synced'
         : 'Purchase return processed successfully',
-      data: processedReturn
+      data: enriched
     });
   } catch (error) {
     console.error('❌ [processReturn] Error:', error);
@@ -592,9 +602,14 @@ const getReturnById = async (req, res) => {
 
     console.log(`✅ [getReturnById] Return found: ${purchaseReturn.returnNumber}`);
 
+    const enriched = await PurchaseReturnModel.enrichReturnActionFlags(
+      purchaseReturn,
+      companyId
+    );
+
     res.status(200).json({
       success: true,
-      data: purchaseReturn
+      data: enriched
     });
   } catch (error) {
     console.error('❌ [getReturnById] Error:', error);

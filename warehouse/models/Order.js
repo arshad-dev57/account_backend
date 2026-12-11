@@ -134,7 +134,7 @@ class OrderModel {
   // GET ALL ORDERS WITH FILTERS
   // ============================================================
   static async findAll(filter = {}, options = {}) {
-    const { skip, take, orderBy = { orderDate: 'desc' } } = options;
+    const { skip, take, orderBy = { createdAt: 'desc' } } = options;
     
     return await prisma.order.findMany({
       where: filter,

@@ -6,6 +6,7 @@ const { protect } = require('../../middleware/authMiddleware');
 const {
   createInvoiceFromGRN,
   createInvoiceFromSources,
+  createManualInvoice,
   createInvoiceFromPurchaseOrder,
   postPurchaseInvoice,
   getPurchaseInvoices,
@@ -56,6 +57,9 @@ router.post('/from-sources', createInvoiceFromSources);
 
 // Create invoice from Purchase Order
 router.post('/from-po', createInvoiceFromPurchaseOrder);
+
+// Create manual invoice (supplier + items, no PO / GRN)
+router.post('/manual', createManualInvoice);
 
 // ============================================================
 // ─── ACTION ROUTES ──────────────────────────────────────────

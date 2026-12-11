@@ -607,7 +607,7 @@ class PurchasePaymentMakeModel {
   // GET ALL PAYMENTS WITH FILTERS - ✅ FIXED
   // ============================================================
   static async findAll(filter = {}, options = {}) {
-    const { skip, take, orderBy = { paymentDate: 'desc' } } = options;
+    const { skip, take, orderBy = { createdAt: 'desc' } } = options;
 
     // ✅ FIXED: Map userId to createdBy if present
     const cleanFilter = { ...filter };

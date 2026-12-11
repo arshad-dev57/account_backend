@@ -514,7 +514,7 @@ const getSalesInvoices = async (req, res) => {
       customerId,
       fromDate,
       toDate,
-      sortBy = 'invoiceDate',
+      sortBy = 'createdAt',
       sortOrder = 'desc',
       locationId,
     } = req.query;
@@ -564,7 +564,21 @@ const getSalesInvoices = async (req, res) => {
     const pageNum = parseInt(page);
     const limitNum = parseInt(limit);
     const skip = (pageNum - 1) * limitNum;
-    const orderBy = { [sortBy]: sortOrder === 'asc' ? 'asc' : 'desc' };
+    const dir = sortOrder === 'asc' ? 'asc' : 'desc';
+    const allowedSort = new Set([
+      'createdAt',
+      'invoiceDate',
+      'invoiceNumber',
+      'customerName',
+      'invoiceStatus',
+      'paymentStatus',
+      'grandTotal',
+    ]);
+    const sortField = allowedSort.has(String(sortBy)) ? String(sortBy) : 'createdAt';
+    const orderBy =
+      sortField === 'createdAt'
+        ? { createdAt: dir }
+        : [{ [sortField]: dir }, { createdAt: 'desc' }];
 
     const [invoices, total, kpi, stats] = await Promise.all([
       SalesInvoice.findAll(filter, { skip, take: limitNum, orderBy }),

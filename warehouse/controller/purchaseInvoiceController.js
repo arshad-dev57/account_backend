@@ -14,7 +14,50 @@ const {
   assertInstallmentPurchaseAllowed,
 } = require('../../utils/companyBusinessConfig');
 
+/** Professional header details + extra charges accepted on every create route. */
+const INVOICE_EXTRA_KEYS = [
+  'supplierAddress',
+  'supplierTaxNumber',
+  'supplierInvoiceDate',
+  'referenceNo',
+  'billingAddress',
+  'deliveryAddress',
+  'shippingMethod',
+  'deliveryTerms',
+  'shippingCharges',
+  'otherCharges',
+  'roundOff',
+  'termsConditions',
+  'internalNotes',
+  'currencyId',
+  'exchangeRate',
+  'exchangeRateDate',
+  'locationId',
+  'items',
+];
+
+function pickInvoiceExtras(body = {}) {
+  const out = {};
+  for (const key of INVOICE_EXTRA_KEYS) {
+    if (body[key] !== undefined) out[key] = body[key];
+  }
+  // Draft = saved & editable, not yet posted (no journal / payable / stock)
+  const saveAsDraft = body.saveAsDraft === true || body.saveAsDraft === 'true';
+  if (saveAsDraft) {
+    if (body.isInstallmentPurchase === true || body.isInstallmentPurchase === 'true') {
+      const err = new Error(
+        'Installment purchase invoices must be posted directly; they cannot be saved as a draft'
+      );
+      err.statusCode = 400;
+      throw err;
+    }
+    out.saveAsDraft = true;
+  }
+  return out;
+}
+
 async function attachPurchaseInstallmentSchedule(companyId, invoice, body, postingDate) {
+  if (invoice?.invoiceStatus === 'Draft') return invoice;
   const installmentInput = normalizeInstallmentPurchaseInput(body || {});
   if (!installmentInput.isInstallmentPurchase || !invoice?.id) return invoice;
 
@@ -129,6 +172,7 @@ const createInvoiceFromGRN = async (req, res) => {
     }
 
     const invoiceData = {
+      ...pickInvoiceExtras(req.body),
       goodsReceivingId,
       supplierInvoiceNo,
       invoiceDate,
@@ -149,7 +193,7 @@ const createInvoiceFromGRN = async (req, res) => {
       postingDate
     );
 
-    await taxCalculationService.recordFromDocument({
+    if (invoice.invoiceStatus !== 'Draft') await taxCalculationService.recordFromDocument({
       companyId,
       transactionId: invoice.id,
       transactionType: 'PurchaseInvoice',
@@ -158,7 +202,7 @@ const createInvoiceFromGRN = async (req, res) => {
 
     res.status(201).json({
       success: true,
-      message: 'Purchase invoice created as draft. Review and post when ready.',
+      message: invoice.invoiceStatus === 'Draft' ? 'Purchase invoice saved as draft' : 'Purchase invoice created and posted successfully',
       data: invoice
     });
   } catch (error) {
@@ -203,6 +247,7 @@ const createInvoiceFromSources = async (req, res) => {
     const fiscalYearId = await resolveFiscalYearId(userId, postingDate);
 
     let invoice = await PurchaseInvoice.createFromSources({
+      ...pickInvoiceExtras(req.body),
       goodsReceivingIds: goodsReceivingIds || [],
       purchaseOrderIds: purchaseOrderIds || [],
       items,
@@ -227,11 +272,94 @@ const createInvoiceFromSources = async (req, res) => {
 
     res.status(201).json({
       success: true,
-      message: 'Purchase invoice draft created from selected documents',
+      message: invoice.invoiceStatus === 'Draft' ? 'Purchase invoice saved as draft' : 'Purchase invoice created and posted successfully',
       data: invoice,
     });
   } catch (error) {
     console.error('Create invoice from sources error:', error);
+    res.status(error.statusCode || 400).json({
+      success: false,
+      code: error.code,
+      message: error.message || 'Server error',
+    });
+  }
+};
+
+// @desc    Create manual Purchase Invoice (supplier + items picked directly)
+// @route   POST /api/purchase/invoices/manual
+// @access  Private
+const createManualInvoice = async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const companyId = req.user.companyId;
+    const {
+      supplierId,
+      items,
+      supplierInvoiceNo,
+      invoiceDate,
+      dueDate,
+      paymentTerms,
+      notes,
+    } = req.body;
+
+    if (!supplierId) {
+      return res.status(400).json({ success: false, message: 'Supplier is required' });
+    }
+    if (!Array.isArray(items) || items.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'Add at least one item to the invoice',
+      });
+    }
+
+    const postingDate = invoiceDate ? new Date(invoiceDate) : new Date();
+    try {
+      await fiscalYearGuard(userId, postingDate);
+    } catch (err) {
+      if (err.code === 'FISCAL_YEAR_CLOSED') {
+        return res.status(400).json({ success: false, message: err.message });
+      }
+      throw err;
+    }
+
+    const fiscalYearId = await resolveFiscalYearId(userId, postingDate);
+
+    let invoice = await PurchaseInvoice.createManual({
+      ...pickInvoiceExtras(req.body),
+      supplierId,
+      items,
+      supplierInvoiceNo,
+      invoiceDate,
+      dueDate,
+      paymentTerms,
+      notes,
+      createdBy: userId,
+      userId,
+      companyId,
+      fiscalYearId,
+    });
+
+    invoice = await attachPurchaseInstallmentSchedule(
+      companyId,
+      invoice,
+      req.body,
+      postingDate
+    );
+
+    if (invoice.invoiceStatus !== 'Draft') await taxCalculationService.recordFromDocument({
+      companyId,
+      transactionId: invoice.id,
+      transactionType: 'PurchaseInvoice',
+      items: invoice.items || [],
+    });
+
+    res.status(201).json({
+      success: true,
+      message: invoice.invoiceStatus === 'Draft' ? 'Purchase invoice saved as draft' : 'Manual purchase invoice created and posted successfully',
+      data: invoice,
+    });
+  } catch (error) {
+    console.error('Create manual purchase invoice error:', error);
     res.status(error.statusCode || 400).json({
       success: false,
       code: error.code,
@@ -295,6 +423,7 @@ const createInvoiceFromPurchaseOrder = async (req, res) => {
     }
 
     const invoiceData = {
+      ...pickInvoiceExtras(req.body),
       purchaseOrderId,
       supplierInvoiceNo,
       invoiceDate,
@@ -315,7 +444,7 @@ const createInvoiceFromPurchaseOrder = async (req, res) => {
       invoiceDate ? new Date(invoiceDate) : new Date()
     );
 
-    await taxCalculationService.recordFromDocument({
+    if (invoice.invoiceStatus !== 'Draft') await taxCalculationService.recordFromDocument({
       companyId,
       transactionId: invoice.id,
       transactionType: 'PurchaseInvoice',
@@ -324,7 +453,7 @@ const createInvoiceFromPurchaseOrder = async (req, res) => {
 
     res.status(201).json({
       success: true,
-      message: 'Purchase invoice created as draft. Review and post when ready.',
+      message: invoice.invoiceStatus === 'Draft' ? 'Purchase invoice saved as draft' : 'Purchase invoice created and posted successfully',
       data: invoice
     });
   } catch (error) {
@@ -376,7 +505,23 @@ const postPurchaseInvoice = async (req, res) => {
       });
     }
 
+    try {
+      await fiscalYearGuard(userId, invoice.invoiceDate ? new Date(invoice.invoiceDate) : new Date());
+    } catch (err) {
+      if (err.code === 'FISCAL_YEAR_CLOSED') {
+        return res.status(400).json({ success: false, message: err.message });
+      }
+      throw err;
+    }
+
     const postedInvoice = await PurchaseInvoice.postInvoice(id, userId);
+
+    await taxCalculationService.recordFromDocument({
+      companyId,
+      transactionId: postedInvoice.id,
+      transactionType: 'PurchaseInvoice',
+      items: postedInvoice.items || [],
+    });
 
     res.status(200).json({
       success: true,
@@ -411,7 +556,7 @@ const getPurchaseInvoices = async (req, res) => {
       goodsReceivingId,
       fromDate,
       toDate,
-      sortBy = 'invoiceDate',
+      sortBy = 'createdAt',
       sortOrder = 'desc'
     } = req.query;
 
@@ -465,7 +610,21 @@ const getPurchaseInvoices = async (req, res) => {
     const pageNum = parseInt(page);
     const limitNum = parseInt(limit);
     const skip = (pageNum - 1) * limitNum;
-    const orderBy = { [sortBy]: sortOrder === 'asc' ? 'asc' : 'desc' };
+    const dir = sortOrder === 'asc' ? 'asc' : 'desc';
+    const allowedSort = new Set([
+      'createdAt',
+      'invoiceDate',
+      'invoiceNumber',
+      'supplierName',
+      'invoiceStatus',
+      'paymentStatus',
+      'grandTotal',
+    ]);
+    const sortField = allowedSort.has(String(sortBy)) ? String(sortBy) : 'createdAt';
+    const orderBy =
+      sortField === 'createdAt'
+        ? { createdAt: dir }
+        : [{ [sortField]: dir }, { createdAt: 'desc' }];
 
     // ✅ FIXED: Pass companyId to getStats
     const [invoices, total, stats] = await Promise.all([
@@ -555,6 +714,10 @@ const getPurchaseInvoiceById = async (req, res) => {
         },
         inventoryAccount: true,
         apAccount: true,
+        sources: true,
+        currency: true,
+        baseCurrency: true,
+        location: { select: { id: true, name: true, code: true } },
         installmentSchedules: {
           orderBy: { installmentNumber: 'asc' },
         },
@@ -569,37 +732,19 @@ const getPurchaseInvoiceById = async (req, res) => {
     }
 
     const isDraft = invoice.invoiceStatus === 'Draft';
-    const syncedItems = isDraft
-      ? await PurchaseInvoice.syncDraftInvoiceItemsFromReceiving(invoice, companyId)
-      : invoice.items;
-    const subtotal = syncedItems.reduce(
-      (sum, item) => sum + Number(item.quantity || 0) * Number(item.unitPrice || 0),
-      0
-    );
-    const discountTotal = syncedItems.reduce((sum, item) => {
-      const line = Number(item.quantity || 0) * Number(item.unitPrice || 0);
-      return sum + line * (Number(item.discount || 0) / 100);
-    }, 0);
-    const taxTotal = syncedItems.reduce((sum, item) => sum + Number(item.taxAmount || 0), 0);
-    const grandTotal =
-      syncedItems.reduce((sum, item) => sum + Number(item.lineTotal || 0), 0) ||
-      subtotal - discountTotal + taxTotal;
 
+    // Header totals are stored on the invoice (items + shipping / other charges /
+    // round-off), and Draft edits recalculate them in PurchaseInvoice.update().
+    // Do not re-derive them from the lines here or the extra charges get lost.
     res.status(200).json({
       success: true,
       data: {
         ...invoice,
-        items: syncedItems,
-        subtotal,
-        discountTotal,
-        taxTotal,
-        grandTotal,
-        outstanding: grandTotal - Number(invoice.paidAmount || 0),
         canEdit: isDraft,
         canPost: isDraft,
         canCancel: ['Posted', 'Partially Paid'].includes(invoice.invoiceStatus),
         canDelete: isDraft,
-        totalItems: syncedItems?.length || 0,
+        totalItems: invoice.items?.length || 0,
       }
     });
   } catch (error) {
@@ -724,6 +869,7 @@ const updatePurchaseInvoice = async (req, res) => {
     }
 
     const updateData = {
+      ...pickInvoiceExtras(req.body),
       updatedBy: userId,
       ...(supplierInvoiceNo !== undefined && { supplierInvoiceNo }),
       ...(invoiceDate && { invoiceDate: new Date(invoiceDate) }),
@@ -756,10 +902,11 @@ const updatePurchaseInvoice = async (req, res) => {
           productName: product.name,
           sku: product.sku,
           quantity: item.quantity,
-          unitPrice: item.unitPrice || product.costPrice || 0,
+          unitPrice: item.unitPrice ?? product.costPrice ?? 0,
           discount: item.discount || 0,
-          taxRate: item.taxRate || product.taxRate || 0,
-          notes: item.notes || ''
+          taxRate: item.taxRate ?? product.taxRate ?? 0,
+          notes: item.notes || '',
+          ...(item.purchaseOrderItemId && { purchaseOrderItemId: item.purchaseOrderItemId })
         });
       }
       updateData.items = processedItems;
@@ -1320,6 +1467,7 @@ const printPurchaseInvoice = async (req, res) => {
 module.exports = {
   createInvoiceFromGRN,
   createInvoiceFromSources,
+  createManualInvoice,
   createInvoiceFromPurchaseOrder,
   postPurchaseInvoice,
   getPurchaseInvoices,

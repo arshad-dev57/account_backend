@@ -19,10 +19,48 @@ class RefundModel {
       throw new Error('Refund amount must be greater than 0');
     }
 
+    const isPurchaseRefund = data.refundType === 'Purchase Refund';
+    // refunds.return_id has an FK to the SALES returns table, so a purchase
+    // return id must never be written there.
+    let linkedSalesReturnId = null;
+    let resolvedReturnNumber = data.returnNumber || '';
+
     // Cap refund against return remaining or order paid/refundable context
-    if (data.returnId) {
+    if (data.returnId && isPurchaseRefund) {
+      const ret = await prisma.purchaseReturn.findFirst({
+        where: {
+          id: data.returnId,
+          ...(data.companyId ? { companyId: data.companyId } : {}),
+          isActive: true,
+          isDeleted: false,
+        },
+      });
+      if (!ret) throw new Error('Purchase return not found');
+      resolvedReturnNumber = ret.returnNumber;
+
+      const prior = await prisma.refund.findMany({
+        where: {
+          companyId: data.companyId,
+          refundType: 'Purchase Refund',
+          returnNumber: ret.returnNumber,
+          isActive: true,
+          isDeleted: false,
+          refundStatus: { notIn: ['Cancelled', 'Failed', 'Rejected'] },
+        },
+        select: { amount: true },
+      });
+      const alreadyRefunded = prior.reduce((s, r) => s + (Number(r.amount) || 0), 0);
+      const returnTotal = Number(ret.grandTotal) || Number(ret.returnAmount) || 0;
+      const maxRefundable = Math.max(0, returnTotal - alreadyRefunded);
+      if (amount > maxRefundable + 0.0001) {
+        throw new Error(
+          `Refund amount ${amount} exceeds remaining refundable ${maxRefundable} for return ${ret.returnNumber}`
+        );
+      }
+    } else if (data.returnId) {
       const ret = await prisma.return.findUnique({ where: { id: data.returnId } });
       if (!ret) throw new Error('Return not found');
+      linkedSalesReturnId = ret.id;
       const alreadyRefunded = await getRefundedAmountForReturn(data.returnId);
       const maxRefundable = Math.max(0, (Number(ret.totalRefund) || 0) - alreadyRefunded);
       if (amount > maxRefundable + 0.0001) {
@@ -65,8 +103,8 @@ class RefundModel {
         supplierEmail: data.supplierEmail || '',
         supplierPhone: data.supplierPhone || '',
         // Return reference
-        returnId: data.returnId || null,
-        returnNumber: data.returnNumber || '',
+        returnId: linkedSalesReturnId,
+        returnNumber: resolvedReturnNumber,
         // Financial
         amount: data.amount,
         reason: data.reason || '',

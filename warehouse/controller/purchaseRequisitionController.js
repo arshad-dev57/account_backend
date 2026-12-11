@@ -88,7 +88,15 @@ const createPurchaseRequisition = async (req, res) => {
 const getPurchaseRequisitions = async (req, res) => {
   try {
     const companyId = (req.method === 'GET' || req.method === 'HEAD') ? (req.companyIdFilter ?? req.user.companyId) : req.user.companyId;
-    const { status, search, page, limit, locationId } = req.query;
+    const {
+      status,
+      search,
+      page,
+      limit,
+      locationId,
+      sortBy = 'createdAt',
+      sortOrder = 'desc',
+    } = req.query;
     const result = await PurchaseRequisition.findAll({
       companyId,
       locationId: locationId || undefined,
@@ -96,6 +104,8 @@ const getPurchaseRequisitions = async (req, res) => {
       search,
       page,
       limit,
+      sortBy,
+      sortOrder,
     });
     res.json({ success: true, ...result });
   } catch (error) {

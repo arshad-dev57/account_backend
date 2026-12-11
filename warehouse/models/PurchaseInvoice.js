@@ -49,6 +49,107 @@ async function resolveInvoiceFxFields({
   return buildCurrencyPersistFields(resolved, foreignAmount);
 }
 
+const trimOrNull = (v) => {
+  if (v === undefined || v === null) return null;
+  const s = String(v).trim();
+  return s === '' ? null : s;
+};
+
+const finiteNumber = (v, fallback = 0) => {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : fallback;
+};
+
+/**
+ * Apply user edits from the invoice wizard (qty / price / discount / tax, removed lines)
+ * on top of lines built from GRN / PO. When `overrides` is empty the lines are returned as-is.
+ * Quantity can never exceed the system-computed billable quantity.
+ */
+function applyLineOverrides(lines, overrides) {
+  if (!Array.isArray(overrides) || overrides.length === 0) return lines;
+
+  const used = new Set();
+  const result = [];
+
+  for (const line of lines) {
+    const idx = overrides.findIndex((o, i) => {
+      if (used.has(i)) return false;
+      if (o.purchaseOrderItemId && line.purchaseOrderItemId) {
+        return o.purchaseOrderItemId === line.purchaseOrderItemId;
+      }
+      return o.productId && o.productId === line.productId;
+    });
+    if (idx === -1) continue; // line removed by the user
+    used.add(idx);
+    const o = overrides[idx];
+
+    const quantity = Math.min(
+      Math.max(0, finiteNumber(o.quantity, line.quantity)),
+      Number(line.quantity) || 0
+    );
+    if (quantity <= 0) continue;
+
+    const unitPrice = Math.max(0, finiteNumber(o.unitPrice, line.unitPrice));
+    const discount = Math.min(100, Math.max(0, finiteNumber(o.discount, line.discount || 0)));
+    const taxRate = Math.max(0, finiteNumber(o.taxRate, line.taxRate || 0));
+
+    const gross = quantity * unitPrice;
+    const taxable = gross - (gross * discount) / 100;
+    const taxAmount = (taxable * taxRate) / 100;
+
+    result.push({
+      ...line,
+      quantity,
+      unitPrice,
+      discount,
+      taxRate,
+      taxAmount,
+      lineTotal: taxable + taxAmount,
+      notes: o.notes ?? line.notes ?? null,
+    });
+  }
+
+  return result;
+}
+
+function supplierAddressFrom(supplier) {
+  if (!supplier) return null;
+  const parts = [supplier.address, supplier.city, supplier.country]
+    .map((p) => (p == null ? '' : String(p).trim()))
+    .filter(Boolean);
+  return parts.length ? parts.join(', ') : null;
+}
+
+/**
+ * Professional invoice header details + extra charges (freight, other, round-off).
+ * `charges` is added to grandTotal; `fields` are spread into the Prisma create/update.
+ */
+function buildInvoiceHeaderExtras(data = {}) {
+  const shippingCharges = Math.max(0, finiteNumber(data.shippingCharges));
+  const otherCharges = Math.max(0, finiteNumber(data.otherCharges));
+  const roundOff = finiteNumber(data.roundOff);
+  return {
+    charges: shippingCharges + otherCharges + roundOff,
+    fields: {
+      supplierAddress: trimOrNull(data.supplierAddress),
+      supplierTaxNumber: trimOrNull(data.supplierTaxNumber),
+      supplierInvoiceDate: data.supplierInvoiceDate
+        ? new Date(data.supplierInvoiceDate)
+        : null,
+      referenceNo: trimOrNull(data.referenceNo),
+      billingAddress: trimOrNull(data.billingAddress),
+      deliveryAddress: trimOrNull(data.deliveryAddress),
+      shippingMethod: trimOrNull(data.shippingMethod),
+      deliveryTerms: trimOrNull(data.deliveryTerms),
+      shippingCharges,
+      otherCharges,
+      roundOff,
+      termsConditions: trimOrNull(data.termsConditions),
+      internalNotes: trimOrNull(data.internalNotes),
+    },
+  };
+}
+
 function fxPersistSlice(fx) {
   return {
     currencyId: fx.currencyId,
@@ -623,6 +724,20 @@ async function applyPurchaseInvoiceStockIn(tx, invoice, userId) {
   });
   if (alreadyMoved > 0) return;
 
+  // Stock is owned by the GRN (Goods Receiving confirm). An invoice that is
+  // linked to a PO / GRN must NEVER add stock itself, otherwise the same
+  // goods are counted twice (invoice posted first -> +qty, GRN confirmed -> +qty).
+  const linkedSourceCount = await tx.purchaseInvoiceSource.count({
+    where: { invoiceId: invoice.id }
+  });
+  if (
+    invoice.purchaseOrderId ||
+    invoice.goodsReceivingId ||
+    linkedSourceCount > 0
+  ) {
+    return;
+  }
+
   const receivedByProduct = {};
   if (invoice.purchaseOrderId) {
     const grns = await tx.goodsReceiving.findMany({
@@ -803,7 +918,7 @@ class PurchaseInvoiceModel {
         data.companyId
       );
 
-      for (const line of builtItems) {
+      for (const line of applyLineOverrides(builtItems, data.items)) {
         subtotal += line.quantity * line.unitPrice;
         totalDiscount += (line.quantity * line.unitPrice * (line.discount || 0)) / 100;
         totalTax += line.taxAmount || 0;
@@ -816,7 +931,8 @@ class PurchaseInvoiceModel {
         );
       }
 
-      const grandTotal = subtotal - totalDiscount + totalTax;
+      const extras = buildInvoiceHeaderExtras(data);
+      const grandTotal = subtotal - totalDiscount + totalTax + extras.charges;
       const grnsForSource = relatedGrns.length ? relatedGrns : [grn];
       const linkedGrnNumbers = grnsForSource.map((g) => g.grnNumber).join(', ');
 
@@ -882,6 +998,11 @@ class PurchaseInvoiceModel {
           companyId: data.companyId,
           fiscalYearId: data.fiscalYearId,
           locationId: data.locationId || grn.locationId || null,
+          invoiceType: 'Source',
+          ...extras.fields,
+          supplierAddress: extras.fields.supplierAddress ?? supplierAddressFrom(supplier),
+          supplierTaxNumber:
+            extras.fields.supplierTaxNumber ?? (supplier?.gstNumber || supplier?.taxId || null),
           ...fxPersistSlice(fx),
           items: { create: invoiceItems },
           sources: {
@@ -910,10 +1031,8 @@ class PurchaseInvoiceModel {
         canPost: true,
       };
     });
-    if (data.autoPost) {
-      return await this.postInvoice(invoice.id, data.createdBy || data.userId);
-    }
-    return invoice;
+    // Post immediately unless the caller asked to keep it as a draft
+    return await this.finalizeCreatedInvoice(invoice, data);
   }
 
   static async createFromSources(data) {
@@ -924,7 +1043,7 @@ class PurchaseInvoiceModel {
       throw new Error('Select at least one GRN or purchase order');
     }
 
-    return prisma.$transaction(async (tx) => {
+    const invoice = await prisma.$transaction(async (tx) => {
       const invoiceNumber = await nextPurchaseInvoiceNumber(
         data.companyId,
         tx,
@@ -969,9 +1088,33 @@ class PurchaseInvoiceModel {
         throw new Error('One or more purchase orders were not found or cancelled');
       }
 
+      // When invoicing from PO only, also attach related confirmed GRNs so returns can resolve the invoice
+      let relatedGrnsForPos = [];
+      if (!grns.length && pos.length) {
+        relatedGrnsForPos = await tx.goodsReceiving.findMany({
+          where: {
+            companyId: data.companyId,
+            isActive: true,
+            isDeleted: false,
+            status: { in: ['Partially Received', 'Fully Received'] },
+            OR: [
+              { purchaseOrderId: { in: purchaseOrderIds } },
+              { purchaseOrders: { some: { purchaseOrderId: { in: purchaseOrderIds } } } },
+            ],
+          },
+          include: {
+            items: { include: { product: true, purchaseOrderItem: true } },
+            purchaseOrder: { include: { supplier: true } },
+            supplier: true,
+          },
+        });
+      }
+
+      const linkedGrns = grns.length ? grns : relatedGrnsForPos;
+
       const supplierIds = [
         ...new Set([
-          ...grns.map((g) => g.supplierId),
+          ...linkedGrns.map((g) => g.supplierId),
           ...pos.map((p) => p.supplierId),
         ]),
       ];
@@ -979,7 +1122,7 @@ class PurchaseInvoiceModel {
         throw new Error('All selected documents must belong to the same supplier');
       }
 
-      for (const grn of grns) {
+      for (const grn of linkedGrns) {
         const existing = await tx.purchaseInvoice.findFirst({
           where: {
             isActive: true,
@@ -995,7 +1138,7 @@ class PurchaseInvoiceModel {
         }
       }
 
-      const primary = grns[0] || pos[0];
+      const primary = linkedGrns[0] || pos[0];
       const { supplierId, supplier } = await findOrCreateSupplier(
         tx,
         primary.purchaseOrder || primary,
@@ -1135,21 +1278,22 @@ class PurchaseInvoiceModel {
         totalDiscount += disc;
         totalTax += item.taxAmount || 0;
       }
-      const grandTotal = subtotal - totalDiscount + totalTax;
+      const extras = buildInvoiceHeaderExtras(data);
+      const grandTotal = subtotal - totalDiscount + totalTax + extras.charges;
 
       const inventoryAccount = await findOrCreateInventoryAccount(tx, data.companyId, data.userId);
       const apAccount = await findOrCreateAPAccount(tx, data.companyId, data.userId);
 
       const sourceSummary = [
-        ...grns.map((g) => g.grnNumber),
+        ...linkedGrns.map((g) => g.grnNumber),
         ...pos.map((p) => p.orderNumber),
-      ].join(', ');
+      ].filter(Boolean).join(', ');
 
       const fx = await resolveInvoiceFxFields({
         companyId: data.companyId,
         supplierId,
         foreignAmount: grandTotal,
-        sourceDocs: [...grns, ...pos, primary.purchaseOrder].filter(Boolean),
+        sourceDocs: [...linkedGrns, ...pos, primary.purchaseOrder].filter(Boolean),
         currencyId: data.currencyId,
         exchangeRate: data.exchangeRate,
         exchangeRateDate: data.exchangeRateDate,
@@ -1165,11 +1309,11 @@ class PurchaseInvoiceModel {
           supplierEmail: supplier?.email || null,
           supplierPhone: supplier?.phone || null,
           supplierInvoiceNo: data.supplierInvoiceNo || null,
-          purchaseOrderId: pos[0]?.id || grns[0]?.purchaseOrderId || null,
+          purchaseOrderId: pos[0]?.id || linkedGrns[0]?.purchaseOrderId || null,
           purchaseOrderNumber:
-            pos[0]?.orderNumber || grns[0]?.purchaseOrderNumber || null,
-          goodsReceivingId: grns[0]?.id || null,
-          grnNumber: grns[0]?.grnNumber || null,
+            pos[0]?.orderNumber || linkedGrns[0]?.purchaseOrderNumber || null,
+          goodsReceivingId: linkedGrns[0]?.id || null,
+          grnNumber: linkedGrns[0]?.grnNumber || null,
           sourceSummary,
           invoiceDate: new Date(data.invoiceDate || Date.now()),
           dueDate: new Date(data.dueDate || Date.now() + 30 * 24 * 60 * 60 * 1000),
@@ -1189,11 +1333,16 @@ class PurchaseInvoiceModel {
           companyId: data.companyId,
           fiscalYearId: data.fiscalYearId,
           locationId: data.locationId || primary.locationId || null,
+          invoiceType: 'Source',
+          ...extras.fields,
+          supplierAddress: extras.fields.supplierAddress ?? supplierAddressFrom(supplier),
+          supplierTaxNumber:
+            extras.fields.supplierTaxNumber ?? (supplier?.gstNumber || supplier?.taxId || null),
           ...fxPersistSlice(fx),
           items: { create: invoiceItems },
           sources: {
             create: [
-              ...grns.map((g) => ({
+              ...linkedGrns.map((g) => ({
                 sourceType: 'GRN',
                 goodsReceivingId: g.id,
                 purchaseOrderId: g.purchaseOrderId,
@@ -1224,6 +1373,8 @@ class PurchaseInvoiceModel {
         canPost: true,
       };
     });
+    // Post immediately unless the caller asked to keep it as a draft
+    return await this.finalizeCreatedInvoice(invoice, data);
   }
 
   static async createFromPurchaseOrder(data) {
@@ -1290,7 +1441,7 @@ class PurchaseInvoiceModel {
       let totalDiscount = 0;
       let totalTax = 0;
 
-      const invoiceItems = purchaseOrder.items
+      const builtPoItems = purchaseOrder.items
         .map(item => {
           const receivedQuantity = receivedQty[item.id] || 0;
           const quantity =
@@ -1303,10 +1454,6 @@ class PurchaseInvoiceModel {
           const taxableAmount = lineTotal - discountAmount;
           const taxAmount = (taxableAmount * (item.taxRate || 0)) / 100;
           const total = taxableAmount + taxAmount;
-
-          subtotal += lineTotal;
-          totalDiscount += discountAmount;
-          totalTax += taxAmount;
 
           return {
             productId: item.productId,
@@ -1324,11 +1471,21 @@ class PurchaseInvoiceModel {
         })
         .filter(item => item !== null);
 
+      const invoiceItems = applyLineOverrides(builtPoItems, data.items);
+
+      for (const line of invoiceItems) {
+        const gross = line.quantity * line.unitPrice;
+        subtotal += gross;
+        totalDiscount += (gross * (line.discount || 0)) / 100;
+        totalTax += line.taxAmount || 0;
+      }
+
       if (invoiceItems.length === 0) {
         throw new Error('Purchase order has no items to invoice');
       }
 
-      const grandTotal = subtotal - totalDiscount + totalTax;
+      const extras = buildInvoiceHeaderExtras(data);
+      const grandTotal = subtotal - totalDiscount + totalTax + extras.charges;
 
       const inventoryAccount = await findOrCreateInventoryAccount(
         tx,
@@ -1353,6 +1510,9 @@ class PurchaseInvoiceModel {
         client: tx,
       });
 
+      const relatedGrns = purchaseOrder.goodsReceivings || [];
+      const primaryGrn = relatedGrns[0] || null;
+
       const invoice = await tx.purchaseInvoice.create({
         data: {
           invoiceNumber,
@@ -1363,9 +1523,12 @@ class PurchaseInvoiceModel {
           supplierInvoiceNo: data.supplierInvoiceNo || null,
           purchaseOrderId: purchaseOrder.id,
           purchaseOrderNumber: purchaseOrder.orderNumber,
-          goodsReceivingId: null,
-          grnNumber: null,
-          sourceSummary: purchaseOrder.orderNumber,
+          goodsReceivingId: primaryGrn?.id || null,
+          grnNumber: primaryGrn?.grnNumber || null,
+          sourceSummary: [
+            purchaseOrder.orderNumber,
+            ...relatedGrns.map((g) => g.grnNumber),
+          ].filter(Boolean).join(', '),
           invoiceDate: new Date(data.invoiceDate || Date.now()),
           dueDate: new Date(data.dueDate || Date.now() + 30 * 24 * 60 * 60 * 1000),
           paymentTerms: data.paymentTerms || 'Net 30',
@@ -1383,7 +1546,12 @@ class PurchaseInvoiceModel {
           createdBy: data.createdBy,
           companyId: data.companyId,
           fiscalYearId: data.fiscalYearId,
-          locationId: data.locationId || purchaseOrder.locationId || null,
+          locationId: data.locationId || purchaseOrder.locationId || primaryGrn?.locationId || null,
+          invoiceType: 'Source',
+          ...extras.fields,
+          supplierAddress: extras.fields.supplierAddress ?? supplierAddressFrom(supplier),
+          supplierTaxNumber:
+            extras.fields.supplierTaxNumber ?? (supplier?.gstNumber || supplier?.taxId || null),
           ...fxPersistSlice(fx),
           items: { create: invoiceItems },
           sources: {
@@ -1393,6 +1561,12 @@ class PurchaseInvoiceModel {
                 purchaseOrderId: purchaseOrder.id,
                 sourceNumber: purchaseOrder.orderNumber,
               },
+              ...relatedGrns.map((g) => ({
+                sourceType: 'GRN',
+                goodsReceivingId: g.id,
+                purchaseOrderId: purchaseOrder.id,
+                sourceNumber: g.grnNumber,
+              })),
             ],
           },
         },
@@ -1400,6 +1574,7 @@ class PurchaseInvoiceModel {
           items: { include: { product: true } },
           supplier: true,
           purchaseOrder: true,
+          goodsReceiving: true,
           sources: true,
           currency: true,
           baseCurrency: true,
@@ -1413,10 +1588,165 @@ class PurchaseInvoiceModel {
       };
     });
 
-    if (data.autoPost) {
-      return await this.postInvoice(invoice.id, data.createdBy || data.userId);
+    // Post immediately unless the caller asked to keep it as a draft
+    return await this.finalizeCreatedInvoice(invoice, data);
+  }
+
+  // ============================================================
+  // CREATE MANUAL INVOICE (supplier + items picked directly, no PO / GRN)
+  // Stock is received by the invoice itself (see applyPurchaseInvoiceStockIn).
+  // ============================================================
+  static async createManual(data) {
+    const invoice = await prisma.$transaction(async (tx) => {
+      if (!data.supplierId) throw new Error('Supplier is required');
+
+      const supplier = await tx.supplier.findFirst({
+        where: { id: data.supplierId, companyId: data.companyId },
+      });
+      if (!supplier) throw new Error('Supplier not found');
+
+      const rawItems = Array.isArray(data.items) ? data.items : [];
+      if (!rawItems.length) throw new Error('Add at least one item to the invoice');
+
+      const productIds = [...new Set(rawItems.map((i) => i.productId).filter(Boolean))];
+      const products = await tx.product.findMany({
+        where: { id: { in: productIds }, companyId: data.companyId },
+      });
+      const productById = new Map(products.map((p) => [p.id, p]));
+
+      let subtotal = 0;
+      let totalDiscount = 0;
+      let totalTax = 0;
+      const invoiceItems = [];
+
+      for (const raw of rawItems) {
+        const product = productById.get(raw.productId);
+        if (!product) {
+          throw new Error(`Product not found: ${raw.productName || raw.productId}`);
+        }
+        const quantity = finiteNumber(raw.quantity);
+        if (quantity <= 0) {
+          throw new Error(`Quantity must be greater than 0 for ${product.name}`);
+        }
+        const unitPrice = finiteNumber(raw.unitPrice, -1);
+        if (unitPrice < 0) {
+          throw new Error(`Invalid unit price for ${product.name}`);
+        }
+        const discount = Math.min(100, Math.max(0, finiteNumber(raw.discount)));
+        const taxRate = Math.max(0, finiteNumber(raw.taxRate));
+
+        const gross = quantity * unitPrice;
+        const discountAmount = (gross * discount) / 100;
+        const taxable = gross - discountAmount;
+        const taxAmount = (taxable * taxRate) / 100;
+
+        subtotal += gross;
+        totalDiscount += discountAmount;
+        totalTax += taxAmount;
+
+        invoiceItems.push({
+          productId: product.id,
+          productName: product.name,
+          sku: product.sku || raw.sku || '',
+          quantity,
+          unitPrice,
+          discount,
+          taxRate,
+          taxAmount,
+          lineTotal: taxable + taxAmount,
+          notes: trimOrNull(raw.notes),
+        });
+      }
+
+      const extras = buildInvoiceHeaderExtras(data);
+      const grandTotal = subtotal - totalDiscount + totalTax + extras.charges;
+      if (grandTotal < 0) throw new Error('Invoice total cannot be negative');
+
+      const invoiceNumber = await nextPurchaseInvoiceNumber(
+        data.companyId,
+        tx,
+        data.invoiceNumber || null
+      );
+
+      const inventoryAccount = await findOrCreateInventoryAccount(
+        tx,
+        data.companyId,
+        data.userId
+      );
+      const apAccount = await findOrCreateAPAccount(tx, data.companyId, data.userId);
+
+      const fx = await resolveInvoiceFxFields({
+        companyId: data.companyId,
+        supplierId: supplier.id,
+        foreignAmount: grandTotal,
+        sourceDocs: [],
+        currencyId: data.currencyId,
+        exchangeRate: data.exchangeRate,
+        exchangeRateDate: data.exchangeRateDate,
+        asOfDate: data.invoiceDate ? new Date(data.invoiceDate) : new Date(),
+        client: tx,
+      });
+
+      return tx.purchaseInvoice.create({
+        data: {
+          invoiceNumber,
+          invoiceType: 'Manual',
+          supplierId: supplier.id,
+          supplierName: supplier.name,
+          supplierEmail: supplier.email || null,
+          supplierPhone: supplier.phone || null,
+          supplierInvoiceNo: trimOrNull(data.supplierInvoiceNo),
+          sourceSummary: 'Manual invoice',
+          invoiceDate: new Date(data.invoiceDate || Date.now()),
+          dueDate: new Date(data.dueDate || Date.now() + 30 * 24 * 60 * 60 * 1000),
+          paymentTerms: data.paymentTerms || supplier.paymentTerms || 'Net 30',
+          subtotal,
+          discountTotal: totalDiscount,
+          taxTotal: totalTax,
+          grandTotal,
+          paidAmount: 0,
+          outstanding: grandTotal,
+          invoiceStatus: 'Draft',
+          paymentStatus: 'Unpaid',
+          notes: trimOrNull(data.notes),
+          inventoryAccountId: inventoryAccount.id,
+          apAccountId: apAccount.id,
+          createdBy: data.createdBy,
+          companyId: data.companyId,
+          fiscalYearId: data.fiscalYearId,
+          locationId: data.locationId || null,
+          ...extras.fields,
+          supplierAddress:
+            extras.fields.supplierAddress ?? supplierAddressFrom(supplier),
+          supplierTaxNumber:
+            extras.fields.supplierTaxNumber ??
+            (supplier.gstNumber || supplier.taxId || null),
+          ...fxPersistSlice(fx),
+          items: { create: invoiceItems },
+        },
+        include: {
+          items: { include: { product: true } },
+          supplier: true,
+          currency: true,
+          baseCurrency: true,
+        },
+      });
+    });
+
+    // Post immediately unless the caller asked to keep it as a draft
+    return await this.finalizeCreatedInvoice(invoice, data);
+  }
+
+  /**
+   * Post straight away (default), or leave the invoice as an editable Draft
+   * when the caller passed `saveAsDraft`. Drafts have no journal entry, payable
+   * or stock movement until they are posted.
+   */
+  static async finalizeCreatedInvoice(invoice, data) {
+    if (data.saveAsDraft) {
+      return await this.findById(invoice.id);
     }
-    return invoice;
+    return await this.postInvoice(invoice.id, data.createdBy || data.userId);
   }
 
   static async postInvoice(invoiceId, userId) {
@@ -1605,7 +1935,7 @@ class PurchaseInvoiceModel {
   // GET ALL INVOICES WITH FILTERS
   // ============================================================
   static async findAll(filter = {}, options = {}) {
-    const { skip, take, orderBy = { invoiceDate: 'desc' } } = options;
+    const { skip, take, orderBy = { createdAt: 'desc' } } = options;
 
     const cleanFilter = { ...filter };
     if (cleanFilter.userId) {
@@ -1682,8 +2012,43 @@ class PurchaseInvoiceModel {
         ...(data.dueDate && { dueDate: new Date(data.dueDate) }),
         ...(data.paymentTerms && { paymentTerms: data.paymentTerms }),
         ...(data.notes !== undefined && { notes: data.notes }),
+        ...(data.locationId !== undefined && { locationId: data.locationId || null }),
         ...(data.status && { invoiceStatus: data.status })
       };
+
+      // Professional header details (only touch what was sent)
+      const textFields = [
+        'supplierAddress', 'supplierTaxNumber', 'referenceNo', 'billingAddress',
+        'deliveryAddress', 'shippingMethod', 'deliveryTerms', 'termsConditions', 'internalNotes',
+      ];
+      for (const key of textFields) {
+        if (data[key] !== undefined) updateData[key] = trimOrNull(data[key]);
+      }
+      if (data.supplierInvoiceDate !== undefined) {
+        updateData.supplierInvoiceDate = data.supplierInvoiceDate
+          ? new Date(data.supplierInvoiceDate)
+          : null;
+      }
+
+      const chargesTouched = ['shippingCharges', 'otherCharges', 'roundOff'].some(
+        (k) => data[k] !== undefined
+      );
+      const shippingCharges =
+        data.shippingCharges !== undefined
+          ? Math.max(0, finiteNumber(data.shippingCharges))
+          : invoice.shippingCharges || 0;
+      const otherCharges =
+        data.otherCharges !== undefined
+          ? Math.max(0, finiteNumber(data.otherCharges))
+          : invoice.otherCharges || 0;
+      const roundOff =
+        data.roundOff !== undefined ? finiteNumber(data.roundOff) : invoice.roundOff || 0;
+      const extraCharges = shippingCharges + otherCharges + roundOff;
+      if (chargesTouched) {
+        updateData.shippingCharges = shippingCharges;
+        updateData.otherCharges = otherCharges;
+        updateData.roundOff = roundOff;
+      }
 
       if (data.items) {
         await tx.purchaseInvoiceItem.deleteMany({ where: { invoiceId: id } });
@@ -1709,11 +2074,12 @@ class PurchaseInvoiceModel {
             taxRate: item.taxRate || 0,
             taxAmount: taxAmount,
             lineTotal: total,
-            notes: item.notes || null
+            notes: item.notes || null,
+            ...(item.purchaseOrderItemId && { purchaseOrderItemId: item.purchaseOrderItemId })
           };
         });
 
-        const grandTotal = subtotal - totalDiscount + totalTax;
+        const grandTotal = subtotal - totalDiscount + totalTax + extraCharges;
         updateData.subtotal = subtotal;
         updateData.discountTotal = totalDiscount;
         updateData.taxTotal = totalTax;
@@ -1734,17 +2100,28 @@ class PurchaseInvoiceModel {
         });
         Object.assign(updateData, fxPersistSlice(fx));
       } else if (
+        chargesTouched ||
         data.currencyId !== undefined ||
         data.exchangeRate !== undefined ||
         data.exchangeRateDate !== undefined
       ) {
+        let foreignTotal = invoice.grandTotal;
+        if (chargesTouched) {
+          foreignTotal =
+            (invoice.subtotal || 0) -
+            (invoice.discountTotal || 0) +
+            (invoice.taxTotal || 0) +
+            extraCharges;
+          updateData.grandTotal = foreignTotal;
+          updateData.outstanding = foreignTotal - invoice.paidAmount;
+        }
         const fx = await resolveInvoiceFxFields({
           companyId: invoice.companyId,
           supplierId: invoice.supplierId,
           currencyId: data.currencyId || invoice.currencyId,
           exchangeRate: data.exchangeRate != null ? data.exchangeRate : invoice.exchangeRate,
           exchangeRateDate: data.exchangeRateDate || invoice.exchangeRateDate,
-          foreignAmount: invoice.grandTotal,
+          foreignAmount: foreignTotal,
           sourceDocs: [],
           client: tx,
         });

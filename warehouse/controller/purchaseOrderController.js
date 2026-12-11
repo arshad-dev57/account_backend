@@ -146,7 +146,7 @@ const getPurchaseOrders = async (req, res) => {
       supplierId,
       fromDate,
       toDate,
-      sortBy = 'orderDate',
+      sortBy = 'createdAt',
       sortOrder = 'desc',
       locationId,
     } = req.query;
@@ -188,7 +188,21 @@ const getPurchaseOrders = async (req, res) => {
     const pageNum = parseInt(page);
     const limitNum = parseInt(limit);
     const skip = (pageNum - 1) * limitNum;
-    const orderBy = { [sortBy]: sortOrder === 'asc' ? 'asc' : 'desc' };
+    const dir = sortOrder === 'asc' ? 'asc' : 'desc';
+    const allowedSort = new Set([
+      'createdAt',
+      'orderDate',
+      'orderNumber',
+      'supplierName',
+      'status',
+      'grandTotal',
+    ]);
+    const sortField = allowedSort.has(String(sortBy)) ? String(sortBy) : 'createdAt';
+    // Newest first; keep createdAt as tie-breaker for same-day document dates
+    const orderBy =
+      sortField === 'createdAt'
+        ? { createdAt: dir }
+        : [{ [sortField]: dir }, { createdAt: 'desc' }];
 
     // ✅ FIXED: Pass companyId to getStats
     const [orders, total, stats] = await Promise.all([
