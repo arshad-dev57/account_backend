@@ -390,7 +390,7 @@ class PurchaseOrderModel {
         items: {
           include: {
             product: {
-              select: { id: true, name: true, sku: true, costPrice: true }
+              select: { id: true, name: true, sku: true, costPrice: true, hsCode: true }
             }
           }
         },

@@ -60,9 +60,14 @@ function parseBool(value, fallback = true) {
   return fallback;
 }
 
-function scopeKeyFor(user) {
-  if (user.companyId) return `company:${user.companyId}`;
-  return `user:${user.id}`;
+function scopeKeyFor(user, purchase = false) {
+  const tenantKey = user.companyId ? `company:${user.companyId}` : `user:${user.id}`;
+  return purchase ? `purchase:${tenantKey}` : tenantKey;
+}
+
+function serializePurchase(row) {
+  const { fbrEnabled, fbrTestingNumber, layout, ...settings } = serialize(row);
+  return { ...settings, footerText: row?.footerText ?? settings.footerText };
 }
 
 /** Used by login / other controllers to embed PDF settings in auth payloads. */
@@ -151,7 +156,7 @@ function normalizeColor(value, fallback = '#014582') {
 }
 
 // GET /api/pdf-report-settings
-exports.getPdfReportSettings = async (req, res) => {
+async function getSettings(req, res, purchase = false) {
   try {
     const userId = req.user.id;
     const user = await prisma.user.findUnique({
@@ -163,14 +168,14 @@ exports.getPdfReportSettings = async (req, res) => {
       return res.status(404).json({ success: false, message: 'User not found' });
     }
 
-    const scopeKey = scopeKeyFor(user);
+    const scopeKey = scopeKeyFor(user, purchase);
     const row = await pdfSettingsDelegate().findUnique({
       where: { scopeKey }
     });
 
     res.status(200).json({
       success: true,
-      data: serialize(row)
+      data: purchase ? serializePurchase(row) : serialize(row)
     });
   } catch (error) {
     console.error('Error getting PDF report settings:', error);
@@ -180,10 +185,10 @@ exports.getPdfReportSettings = async (req, res) => {
       error: error.message
     });
   }
-};
+}
 
 // PUT /api/pdf-report-settings
-exports.updatePdfReportSettings = async (req, res) => {
+async function updateSettings(req, res, purchase = false) {
   try {
     const userId = req.user.id;
     const body = req.body || {};
@@ -222,7 +227,7 @@ exports.updatePdfReportSettings = async (req, res) => {
       }
     }
 
-    const scopeKey = scopeKeyFor(user);
+    const scopeKey = scopeKeyFor(user, purchase);
     const existing = await pdfSettingsDelegate().findUnique({
       where: { scopeKey }
     });
@@ -245,8 +250,8 @@ exports.updatePdfReportSettings = async (req, res) => {
       strn:
         body.strn !== undefined ? String(body.strn) : existing?.strn || '',
       ntn: body.ntn !== undefined ? String(body.ntn) : existing?.ntn || '',
-      logo: logo || existing?.logo || '',
-      signature: signature || existing?.signature || '',
+      logo: purchase && body.logo === '' && !logo ? '' : logo || existing?.logo || '',
+      signature: purchase && body.signature === '' && !signature ? '' : signature || existing?.signature || '',
       showLogo: parseBool(body.showLogo, existing?.showLogo ?? true),
       showSignature: parseBool(
         body.showSignature,
@@ -261,8 +266,8 @@ exports.updatePdfReportSettings = async (req, res) => {
         body.showPageNumbers,
         existing?.showPageNumbers ?? true
       ),
-      fbrEnabled: parseBool(body.fbrEnabled, existing?.fbrEnabled ?? false),
-      layout: normalizeLayout(body.layout, existing?.layout || 'classic'),
+      fbrEnabled: purchase ? false : parseBool(body.fbrEnabled, existing?.fbrEnabled ?? false),
+      layout: purchase ? 'purchase' : normalizeLayout(body.layout, existing?.layout || 'classic'),
       logoPosition: normalizePosition(
         body.logoPosition,
         existing?.logoPosition || 'left'
@@ -274,7 +279,8 @@ exports.updatePdfReportSettings = async (req, res) => {
       footerText:
         body.footerText !== undefined
           ? String(body.footerText)
-          : existing?.footerText || 'Confidential - For Internal Use Only',
+          : (purchase ? existing?.footerText ?? 'Confidential - For Internal Use Only'
+            : existing?.footerText || 'Confidential - For Internal Use Only'),
       accentColor: normalizeColor(
         body.accentColor,
         existing?.accentColor || '#014582'
@@ -283,10 +289,9 @@ exports.updatePdfReportSettings = async (req, res) => {
         body.signatureLabel !== undefined
           ? String(body.signatureLabel)
           : existing?.signatureLabel || 'Authorized Signature',
-      fbrTestingNumber:
-        body.fbrTestingNumber !== undefined
-          ? String(body.fbrTestingNumber)
-          : existing?.fbrTestingNumber || ''
+      fbrTestingNumber: purchase
+        ? ''
+        : String(body.fbrTestingNumber ?? existing?.fbrTestingNumber ?? '')
     };
 
     const row = await pdfSettingsDelegate().upsert({
@@ -301,7 +306,7 @@ exports.updatePdfReportSettings = async (req, res) => {
     res.status(200).json({
       success: true,
       message: 'PDF report settings saved successfully',
-      data: serialize(row)
+      data: purchase ? serializePurchase(row) : serialize(row)
     });
   } catch (error) {
     console.error('Error updating PDF report settings:', error);
@@ -311,4 +316,9 @@ exports.updatePdfReportSettings = async (req, res) => {
       error: error.message
     });
   }
-};
+}
+
+exports.getPdfReportSettings = (req, res) => getSettings(req, res);
+exports.updatePdfReportSettings = (req, res) => updateSettings(req, res);
+exports.getPurchasePdfSettings = (req, res) => getSettings(req, res, true);
+exports.updatePurchasePdfSettings = (req, res) => updateSettings(req, res, true);

@@ -273,6 +273,13 @@ async function applyGRNInventory(tx, { goodsReceiving, userId, companyId }) {
   return updatedGRN;
 }
 
+const receivingCurrency = { select: { code: true, decimalPlaces: true } };
+const receivingPurchaseOrders = {
+  include: {
+    purchaseOrder: { select: { currency: receivingCurrency } },
+  },
+};
+
 class GoodsReceivingModel {
   // ============================================================
   // CREATE GOODS RECEIVING FROM ONE OR MORE PURCHASE ORDERS
@@ -551,9 +558,11 @@ class GoodsReceivingModel {
             }
           }
         },
-        purchaseOrders: true,
+        currency: receivingCurrency,
+        purchaseOrders: receivingPurchaseOrders,
         purchaseOrder: {
           include: {
+            currency: receivingCurrency,
             supplier: true,
             items: true
           }
@@ -802,9 +811,11 @@ class GoodsReceivingModel {
             }
           }
         },
-        purchaseOrders: true,
+        currency: receivingCurrency,
+        purchaseOrders: receivingPurchaseOrders,
         purchaseOrder: {
           include: {
+            currency: receivingCurrency,
             supplier: true
           }
         },

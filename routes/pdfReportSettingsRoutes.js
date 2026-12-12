@@ -7,6 +7,8 @@ const { protect } = require('../middleware/authMiddleware');
 const {
   getPdfReportSettings,
   updatePdfReportSettings,
+  getPurchasePdfSettings,
+  updatePurchasePdfSettings,
 } = require('../controllers/pdfReportSettingsController');
 
 // Memory storage — Cloudinary is optional. Text-only saves (layout, etc.)
@@ -22,14 +24,14 @@ const upload = multer({
 
 router.use(protect);
 
+const uploadAssets = upload.fields([
+  { name: 'logo', maxCount: 1 },
+  { name: 'signature', maxCount: 1 },
+]);
+
 router.get('/', getPdfReportSettings);
-router.put(
-  '/',
-  upload.fields([
-    { name: 'logo', maxCount: 1 },
-    { name: 'signature', maxCount: 1 },
-  ]),
-  updatePdfReportSettings
-);
+router.put('/', uploadAssets, updatePdfReportSettings);
+router.get('/purchase', getPurchasePdfSettings);
+router.put('/purchase', uploadAssets, updatePurchasePdfSettings);
 
 module.exports = router;
