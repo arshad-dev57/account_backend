@@ -9,6 +9,8 @@ const {
   updatePdfReportSettings,
   getPurchasePdfSettings,
   updatePurchasePdfSettings,
+  salesPrintLayout,
+  balanceSheetPrintLayout,
 } = require('../controllers/pdfReportSettingsController');
 
 // Memory storage — Cloudinary is optional. Text-only saves (layout, etc.)
@@ -33,5 +35,9 @@ router.get('/', getPdfReportSettings);
 router.put('/', uploadAssets, updatePdfReportSettings);
 router.get('/purchase', getPurchasePdfSettings);
 router.put('/purchase', uploadAssets, updatePurchasePdfSettings);
+router.get('/sales-layout', salesPrintLayout);
+router.put('/sales-layout', upload.none(), salesPrintLayout);
+router.get('/balance-sheet-layout', balanceSheetPrintLayout);
+router.put('/balance-sheet-layout', upload.none(), balanceSheetPrintLayout);
 
 module.exports = router;

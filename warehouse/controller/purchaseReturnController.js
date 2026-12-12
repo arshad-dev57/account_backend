@@ -565,6 +565,7 @@ const getReturnById = async (req, res) => {
           }
         },
         supplier: true,
+        currency: { select: { code: true, decimalPlaces: true } },
         purchaseInvoice: {
           include: {
             supplier: true,

@@ -72,6 +72,16 @@ function getDateRange(period, startDate, endDate) {
   return { start, end };
 }
 
+function previousYearDate(value) {
+  const date = new Date(value);
+  const day = date.getDate();
+  date.setDate(1);
+  date.setFullYear(date.getFullYear() - 1);
+  const endOfMonth = new Date(date.getFullYear(), date.getMonth() + 1, 0).getDate();
+  date.setDate(Math.min(day, endOfMonth));
+  return date;
+}
+
 // ============================================================
 // 1. PROFIT & LOSS STATEMENT (User-specific)
 // ============================================================
@@ -80,7 +90,7 @@ exports.getProfitLossStatement = async (req, res) => {
     console.log('\n========== PROFIT & LOSS STATEMENT ==========');
     console.log('🔍 User ID:', req.user.id);
 
-    const { startDate, endDate, period, fiscalYearId, locationId } = req.query;
+    const { startDate, endDate, period, fiscalYearId, locationId, includeComparison } = req.query;
     const userId = req.user.id;
     const companyId = req.companyIdFilter ?? req.user.companyId;
     let { start, end } = getDateRange(period, startDate, endDate);
@@ -101,26 +111,16 @@ exports.getProfitLossStatement = async (req, res) => {
     console.log('📆 Date range:', { start: start.toISOString(), end: end.toISOString() });
 
     const { buildProfitLossFromLedger } = require('../utils/profitLossHelper');
-    const pl = await buildProfitLossFromLedger(companyId, start, end, locationId || null);
-
-    res.status(200).json({
-      success: true,
-      data: {
-        period: {
-          start: start,
-          end: end,
-          displayText: getPeriodDisplayText(period, start, end)
-        },
-        revenue: pl.revenue,
-        costOfGoodsSold: pl.costOfGoodsSold,
-        grossProfit: pl.grossProfit,
-        operatingExpenses: pl.operatingExpenses,
-        otherIncome: pl.otherIncome,
-        otherExpenses: pl.otherExpenses,
-        netProfit: pl.netProfit,
-        netProfitMargin: pl.netProfitMargin
-      }
+    const buildPeriod = async (from, to, label) => ({
+      ...await buildProfitLossFromLedger(companyId, from, to, locationId || null),
+      period: { start: from, end: to, displayText: getPeriodDisplayText(label, from, to) }
     });
+    const data = await buildPeriod(start, end, period);
+    if (includeComparison === 'true') {
+      data.comparison = await buildPeriod(previousYearDate(start), previousYearDate(end), 'Custom Range');
+    }
+
+    res.status(200).json({ success: true, data });
   } catch (error) {
     console.error('❌ Error generating P&L statement:', error);
     res.status(500).json({ 

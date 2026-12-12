@@ -1,9 +1,20 @@
 // controllers/balanceSheetController.js
 
+const prisma = require('../prisma/client');
 const { buildBalanceSheetFromLedger } = require('../utils/balanceSheetHelper');
+function priorYearCutoff(asOf) {
+  const cutoff = new Date(asOf);
+  const day = cutoff.getUTCDate();
+  cutoff.setUTCDate(1);
+  cutoff.setUTCFullYear(cutoff.getUTCFullYear() - 1);
+  const lastDay = new Date(Date.UTC(cutoff.getUTCFullYear(), cutoff.getUTCMonth() + 1, 0)).getUTCDate();
+  cutoff.setUTCDate(Math.min(day, lastDay));
+  return cutoff;
+}
+
 exports.getBalanceSheet = async (req, res) => {
   try {
-    const { period, asOfDate, fiscalYearId, startDate, endDate, locationId } = req.query;
+    const { period, asOfDate, fiscalYearId, startDate, endDate, locationId, includeComparison } = req.query;
     const userId = req.user.id;
     const companyId = req.companyIdFilter ?? req.user.companyId;
 
@@ -23,6 +34,27 @@ exports.getBalanceSheet = async (req, res) => {
       endDate || null,
       locationId || null
     );
+
+    if (includeComparison === 'true') {
+      const cutoff = priorYearCutoff(data.asOfDate);
+      const cutoffDay = new Date(cutoff);
+      cutoffDay.setUTCHours(0, 0, 0, 0);
+      const priorFiscalYear = typeof companyId === 'string'
+        ? await prisma.fiscalYear.findFirst({
+            where: { companyId, startDate: { lte: cutoff }, endDate: { gte: cutoffDay } },
+            orderBy: { startDate: 'desc' },
+            select: { id: true }
+          })
+        : null;
+
+      data.comparisonDate = cutoff;
+      data.comparison = priorFiscalYear
+        ? await buildBalanceSheetFromLedger(
+            userId, companyId, period || 'All Time', cutoff, priorFiscalYear.id,
+            null, null, locationId || null, { historicalComparison: true }
+          )
+        : null;
+    }
 
     res.status(200).json({
       success: true,

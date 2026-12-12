@@ -65,9 +65,18 @@ function scopeKeyFor(user, purchase = false) {
   return purchase ? `purchase:${tenantKey}` : tenantKey;
 }
 
+function normalizePurchaseLayout(value, fallback = 'purchase') {
+  const layouts = ['purchase', 'procurement', 'confirmation', 'grid'];
+  return layouts.includes(value) ? value : layouts.includes(fallback) ? fallback : 'purchase';
+}
+
 function serializePurchase(row) {
   const { fbrEnabled, fbrTestingNumber, layout, ...settings } = serialize(row);
-  return { ...settings, footerText: row?.footerText ?? settings.footerText };
+  return {
+    ...settings,
+    layout: normalizePurchaseLayout(layout),
+    footerText: row?.footerText ?? settings.footerText
+  };
 }
 
 /** Used by login / other controllers to embed PDF settings in auth payloads. */
@@ -267,7 +276,9 @@ async function updateSettings(req, res, purchase = false) {
         existing?.showPageNumbers ?? true
       ),
       fbrEnabled: purchase ? false : parseBool(body.fbrEnabled, existing?.fbrEnabled ?? false),
-      layout: purchase ? 'purchase' : normalizeLayout(body.layout, existing?.layout || 'classic'),
+      layout: purchase
+        ? normalizePurchaseLayout(body.layout, existing?.layout)
+        : normalizeLayout(body.layout, existing?.layout || 'classic'),
       logoPosition: normalizePosition(
         body.logoPosition,
         existing?.logoPosition || 'left'
@@ -322,3 +333,40 @@ exports.getPdfReportSettings = (req, res) => getSettings(req, res);
 exports.updatePdfReportSettings = (req, res) => updateSettings(req, res);
 exports.getPurchasePdfSettings = (req, res) => getSettings(req, res, true);
 exports.updatePurchasePdfSettings = (req, res) => updateSettings(req, res, true);
+
+function reportPrintLayout(report, valid, useActiveCompany = false) {
+  return async (req, res) => {
+    try {
+      const user = await prisma.user.findUnique({
+        where: { id: req.user.id },
+        select: { id: true, companyId: true }
+      });
+      if (!user) return res.status(404).json({ success: false, message: 'User not found' });
+
+      const companyId = useActiveCompany && req.companyMode !== 'all'
+        ? req.user.companyId || user.companyId : user.companyId;
+      const scopeKey = `${report}:${scopeKeyFor({ ...user, companyId })}`;
+      let row;
+      if (req.method === 'PUT') {
+        const layout = req.body?.layout;
+        if (!valid.includes(layout)) {
+          return res.status(400).json({ success: false, message: 'Invalid print layout' });
+        }
+        row = await pdfSettingsDelegate().upsert({
+          where: { scopeKey },
+          create: { scopeKey, companyId, userId: user.id, layout },
+          update: { layout }
+        });
+      } else {
+        row = await pdfSettingsDelegate().findUnique({ where: { scopeKey } });
+      }
+      return res.json({ success: true, data: { layout: valid.includes(row?.layout) ? row.layout : null } });
+    } catch (error) {
+      console.error(`Error syncing ${report} print layout:`, error);
+      return res.status(500).json({ success: false, message: 'Could not sync print layout' });
+    }
+  };
+}
+
+exports.salesPrintLayout = reportPrintLayout('sales', ['sales_tax', 'procurement', 'confirmation', 'grid']);
+exports.balanceSheetPrintLayout = reportPrintLayout('balance-sheet', ['standard', 'ledger', 'statement', 'blue'], true);

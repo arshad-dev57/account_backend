@@ -271,17 +271,20 @@ async function buildBalanceSheetFromLedger(
   fiscalYearId = null,
   startDate = null,
   endDate = null,
-  locationId = null
+  locationId = null,
+  { historicalComparison = false } = {}
 ) {
   if (!companyId) {
     throw new Error('companyId is required to build balance sheet');
   }
 
-  try {
-    const SalesInvoice = require('../warehouse/models/SalesInvoice');
-    await SalesInvoice.backfillMissingJournals(companyId, userId);
-  } catch (err) {
-    console.error('Sales invoice journal backfill skipped:', err.message);
+  if (!historicalComparison) {
+    try {
+      const SalesInvoice = require('../warehouse/models/SalesInvoice');
+      await SalesInvoice.backfillMissingJournals(companyId, userId);
+    } catch (err) {
+      console.error('Sales invoice journal backfill skipped:', err.message);
+    }
   }
 
   let fyStart = null;
@@ -310,7 +313,9 @@ async function buildBalanceSheetFromLedger(
     anchor = now < fyEnd ? now : fyEnd;
   }
 
-  let effectiveAsOf = resolvePeriodAsOfDate(period, asOfDate, anchor);
+  let effectiveAsOf = historicalComparison && asOfDate
+    ? endOfDay(new Date(asOfDate))
+    : resolvePeriodAsOfDate(period, asOfDate, anchor);
   if (fyStart && effectiveAsOf < fyStart) effectiveAsOf = fyStart;
   if (fyEnd && effectiveAsOf > fyEnd) effectiveAsOf = fyEnd;
   if (effectiveAsOf > now) {

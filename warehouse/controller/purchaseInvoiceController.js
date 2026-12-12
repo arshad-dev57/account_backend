@@ -677,7 +677,7 @@ const getPurchaseInvoiceById = async (req, res) => {
         items: {
           include: {
             product: {
-              select: { id: true, name: true, sku: true, costPrice: true, hsCode: true }
+              select: { id: true, name: true, sku: true, costPrice: true, hsCode: true, stockUnitName: true }
             }
           }
         },
@@ -717,7 +717,7 @@ const getPurchaseInvoiceById = async (req, res) => {
         sources: true,
         currency: true,
         baseCurrency: true,
-        location: { select: { id: true, name: true, code: true } },
+        location: { select: { id: true, name: true, code: true, address: true } },
         installmentSchedules: {
           orderBy: { installmentNumber: 'asc' },
         },

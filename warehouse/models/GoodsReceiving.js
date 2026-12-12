@@ -559,10 +559,12 @@ class GoodsReceivingModel {
           }
         },
         currency: receivingCurrency,
+        location: { select: { name: true, address: true } },
         purchaseOrders: receivingPurchaseOrders,
         purchaseOrder: {
           include: {
             currency: receivingCurrency,
+            location: { select: { name: true, address: true } },
             supplier: true,
             items: true
           }
