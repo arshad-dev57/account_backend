@@ -218,6 +218,14 @@ const createManualInvoice = async (req, res) => {
       notes,
       invoiceDate,
       locationId,
+      referenceNo,
+      shippingMethod,
+      deliveryTerms,
+      shippingCharges,
+      otherCharges,
+      roundOff,
+      termsConditions,
+      internalNotes,
     } = req.body;
 
     const {
@@ -321,6 +329,15 @@ const createManualInvoice = async (req, res) => {
       companyId: companyId,  // ✅ Added companyId
       locationId: locationId || null,
       isOpeningBalance,
+      invoiceType: 'Manual',
+      referenceNo,
+      shippingMethod,
+      deliveryTerms,
+      shippingCharges,
+      otherCharges,
+      roundOff,
+      termsConditions,
+      internalNotes,
       ...installmentInput,
     };
 
@@ -367,6 +384,16 @@ const createMultiSourceInvoice = async (req, res) => {
       paymentTerms,
       notes,
       locationId,
+      referenceNo,
+      shippingMethod,
+      deliveryTerms,
+      shippingCharges,
+      otherCharges,
+      roundOff,
+      termsConditions,
+      internalNotes,
+      billingAddress,
+      shippingAddress,
     } = req.body;
     const {
       normalizeInstallmentSaleInput,
@@ -411,6 +438,16 @@ const createMultiSourceInvoice = async (req, res) => {
       companyId,
       locationId,
       fiscalYearId,
+      referenceNo,
+      shippingMethod,
+      deliveryTerms,
+      shippingCharges,
+      otherCharges,
+      roundOff,
+      termsConditions,
+      internalNotes,
+      billingAddress,
+      shippingAddress,
       ...installmentInput,
     });
 

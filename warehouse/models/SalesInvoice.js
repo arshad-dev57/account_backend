@@ -15,6 +15,51 @@ const {
   reverseSalesInvoiceStockOut,
 } = require('../services/inventoryService');
 const { allocateNextNumber } = require('../../services/documentNumberingService');
+const { isCompanyTaxEnabled } = require('../../tax/utils/companyTaxGate');
+
+function gatedTaxRate(rate, taxOn) {
+  if (!taxOn) return 0;
+  return Number(rate) || 0;
+}
+
+function finiteNumber(value, fallback = 0) {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function trimOrNull(value) {
+  if (value == null) return null;
+  const s = String(value).trim();
+  return s ? s : null;
+}
+
+function asAddressJson(value) {
+  if (value == null || value === '') return {};
+  if (typeof value === 'string') return { text: value.trim() };
+  if (typeof value === 'object') return value;
+  return {};
+}
+
+/** Header details + extra charges (same pattern as purchase invoices). */
+function buildSalesInvoiceHeaderExtras(data = {}) {
+  const shippingCharges = Math.max(0, finiteNumber(data.shippingCharges));
+  const otherCharges = Math.max(0, finiteNumber(data.otherCharges));
+  const roundOff = finiteNumber(data.roundOff);
+  return {
+    charges: shippingCharges + otherCharges + roundOff,
+    fields: {
+      invoiceType: trimOrNull(data.invoiceType) || 'Standard',
+      referenceNo: trimOrNull(data.referenceNo),
+      shippingMethod: trimOrNull(data.shippingMethod),
+      deliveryTerms: trimOrNull(data.deliveryTerms),
+      shippingCharges,
+      otherCharges,
+      roundOff,
+      termsConditions: trimOrNull(data.termsConditions),
+      internalNotes: trimOrNull(data.internalNotes),
+    },
+  };
+}
 
 async function nextSalesInvoiceNumber(companyId, tx, manualNumber = null) {
   return allocateNextNumber(companyId, 'sale-invoice', { tx, manualNumber });
@@ -140,6 +185,7 @@ class SalesInvoiceModel {
       }
 
       const companyId = order.companyId;
+      const taxOn = await isCompanyTaxEnabled(companyId);
       const { customerId, customer } = await findOrCreateCustomer(
         tx, order, order.createdBy || userId, userId, companyId
       );
@@ -164,10 +210,11 @@ class SalesInvoiceModel {
         const qty = item.remainingQuantity;
         if (qty <= 0) return null;
 
+        const taxRate = gatedTaxRate(item.taxRate, taxOn);
         const lineTotal = qty * item.unitPrice;
         const discountAmount = (lineTotal * (item.discount || 0)) / 100;
         const taxableAmount = lineTotal - discountAmount;
-        const taxAmount = (taxableAmount * (item.taxRate || 0)) / 100;
+        const taxAmount = (taxableAmount * taxRate) / 100;
         const total = taxableAmount + taxAmount;
         subtotal += lineTotal;
         totalDiscount += discountAmount;
@@ -181,7 +228,7 @@ class SalesInvoiceModel {
           quantity: qty,
           unitPrice: item.unitPrice,
           discount: item.discount || 0,
-          taxRate: item.taxRate || 0,
+          taxRate,
           taxAmount,
           lineTotal: total,
           notes: lineNotes
@@ -302,6 +349,7 @@ class SalesInvoiceModel {
       }
 
       const companyId = delivery.companyId;
+      const taxOn = await isCompanyTaxEnabled(companyId);
       const customerId = delivery.customerId;
       const customer = delivery.customer;
 
@@ -329,7 +377,7 @@ class SalesInvoiceModel {
         const orderItem = delivery.salesOrder?.items?.find(oi => oi.productId === item.productId);
         const unitPrice = item.unitPrice || orderItem?.unitPrice || item.product?.sellingPrice || 0;
         const discount = item.discount ?? orderItem?.discount ?? 0;
-        const taxRate = item.taxRate ?? orderItem?.taxRate ?? 0;
+        const taxRate = gatedTaxRate(item.taxRate ?? orderItem?.taxRate ?? 0, taxOn);
         const qty = item.remainingQuantity;
         const lineOrderId = item.orderId || delivery.salesOrderId || null;
         if (lineOrderId) linkedOrderIds.add(lineOrderId);
@@ -442,6 +490,10 @@ class SalesInvoiceModel {
       installmentCount,
       installmentFrequency,
     } = data;
+    const extras = buildSalesInvoiceHeaderExtras({
+      ...data,
+      invoiceType: data.invoiceType || 'MultiSource',
+    });
 
     if (!orderIds.length && !deliveryIds.length) {
       throw new Error('At least one sales order or delivery ID is required');
@@ -451,6 +503,7 @@ class SalesInvoiceModel {
     }
 
     return await prisma.$transaction(async (tx) => {
+      const taxOn = await isCompanyTaxEnabled(companyId);
       // ── 1. Fetch all source Orders and Deliveries ─────────
       const salesOrders = orderIds.length > 0
         ? await tx.order.findMany({
@@ -622,7 +675,7 @@ class SalesInvoiceModel {
         const qty = Number(item.quantity) || 0;
         const unitPrice = Number(item.unitPrice) || 0;
         const discount = Number(item.discount) || 0;
-        const taxRate = Number(item.taxRate) || 0;
+        const taxRate = gatedTaxRate(item.taxRate, taxOn);
 
         const lineTotal = qty * unitPrice;
         const discountAmount = (lineTotal * discount) / 100;
@@ -652,7 +705,7 @@ class SalesInvoiceModel {
         };
       });
 
-      const grandTotal = subtotal - totalDiscount + totalTax;
+      const grandTotal = subtotal - totalDiscount + totalTax + extras.charges;
 
       const targetCompanyId = companyId || firstSource.companyId;
       const arAccount = await findARAccount(tx, targetCompanyId, userId);
@@ -716,8 +769,12 @@ class SalesInvoiceModel {
           customerName: customer?.name || firstSource.customerName || 'Unknown Customer',
           customerEmail: customer?.email || firstSource.customerEmail || null,
           customerPhone: customer?.phone || firstSource.customerPhone || null,
-          billingAddress: firstSource.billingAddress || {},
-          shippingAddress: firstSource.shippingAddress || {},
+          billingAddress: data.billingAddress != null
+            ? asAddressJson(data.billingAddress)
+            : (firstSource.billingAddress || {}),
+          shippingAddress: data.shippingAddress != null
+            ? asAddressJson(data.shippingAddress)
+            : (firstSource.shippingAddress || {}),
           invoiceDate,
           dueDate: dueDateObj,
           paymentTerms: installmentPlan
@@ -732,6 +789,7 @@ class SalesInvoiceModel {
           invoiceStatus: 'Draft',
           paymentStatus: 'Unpaid',
           notes: finalInvoiceNotes,
+          ...extras.fields,
           salesRevenueAccountId: revenueAccount?.id || null,
           arAccountId: arAccount?.id || null,
           createdBy: userId,
@@ -791,6 +849,7 @@ class SalesInvoiceModel {
         installmentCount,
         installmentFrequency,
       } = data;
+      const extras = buildSalesInvoiceHeaderExtras({ ...data, invoiceType: data.invoiceType || 'Manual' });
 
       if (!customerId && !customerName) throw new Error('Customer is required');
       if (!items || items.length === 0) throw new Error('Invoice must have at least one item');
@@ -843,12 +902,14 @@ class SalesInvoiceModel {
         : new Date(invoiceDate.getTime() + 30 * 24 * 60 * 60 * 1000);
 
       let subtotal = 0, totalDiscount = 0, totalTax = 0;
+      const taxOn = await isCompanyTaxEnabled(companyId);
 
       const invoiceItems = items.map(item => {
+        const taxRate = gatedTaxRate(item.taxRate, taxOn);
         const lineTotal = item.quantity * item.unitPrice;
         const discountAmount = (lineTotal * (item.discount || 0)) / 100;
         const taxableAmount = lineTotal - discountAmount;
-        const taxAmount = (taxableAmount * (item.taxRate || 0)) / 100;
+        const taxAmount = (taxableAmount * taxRate) / 100;
         const total = taxableAmount + taxAmount;
         subtotal += lineTotal;
         totalDiscount += discountAmount;
@@ -860,14 +921,14 @@ class SalesInvoiceModel {
           quantity: item.quantity,
           unitPrice: item.unitPrice,
           discount: item.discount || 0,
-          taxRate: item.taxRate || 0,
+          taxRate,
           taxAmount,
           lineTotal: total,
           notes: item.notes || null
         };
       });
 
-      const grandTotal = subtotal - totalDiscount + totalTax;
+      const grandTotal = subtotal - totalDiscount + totalTax + extras.charges;
 
       let installmentPlan = null;
       if (isInstallmentSale) {
@@ -898,8 +959,8 @@ class SalesInvoiceModel {
           customerName: finalCustomerName,
           customerEmail: finalCustomerEmail || null,
           customerPhone: finalCustomerPhone || null,
-          billingAddress: billingAddress || {},
-          shippingAddress: shippingAddress || {},
+          billingAddress: asAddressJson(billingAddress),
+          shippingAddress: asAddressJson(shippingAddress),
           invoiceDate,
           dueDate: dueDateObj,
           paymentTerms: isInstallmentSale
@@ -920,6 +981,7 @@ class SalesInvoiceModel {
               ? base
               : [base, 'OPENING-BALANCE'].filter(Boolean).join(' ').trim();
           })(),
+          ...extras.fields,
           salesRevenueAccountId: isOpeningBalance ? null : (revenueAccount?.id || null),
           arAccountId: arAccount?.id || null,
           createdBy: createdBy || userId,   // ✅ Use createdBy
@@ -1360,16 +1422,33 @@ class SalesInvoiceModel {
         ...(data.termsConditions !== undefined && { termsConditions: data.termsConditions })
       };
 
+      const extras = buildSalesInvoiceHeaderExtras({
+        shippingCharges: data.shippingCharges !== undefined ? data.shippingCharges : invoice.shippingCharges,
+        otherCharges: data.otherCharges !== undefined ? data.otherCharges : invoice.otherCharges,
+        roundOff: data.roundOff !== undefined ? data.roundOff : invoice.roundOff,
+        referenceNo: data.referenceNo !== undefined ? data.referenceNo : invoice.referenceNo,
+        shippingMethod: data.shippingMethod !== undefined ? data.shippingMethod : invoice.shippingMethod,
+        deliveryTerms: data.deliveryTerms !== undefined ? data.deliveryTerms : invoice.deliveryTerms,
+        termsConditions: data.termsConditions !== undefined ? data.termsConditions : invoice.termsConditions,
+        internalNotes: data.internalNotes !== undefined ? data.internalNotes : invoice.internalNotes,
+        invoiceType: data.invoiceType || invoice.invoiceType,
+      });
+      Object.assign(updateData, extras.fields);
+      if (data.billingAddress !== undefined) updateData.billingAddress = asAddressJson(data.billingAddress);
+      if (data.shippingAddress !== undefined) updateData.shippingAddress = asAddressJson(data.shippingAddress);
+
       if (data.items) {
         await tx.salesInvoiceItem.deleteMany({ where: { invoiceId: id } });
 
         let subtotal = 0, totalDiscount = 0, totalTax = 0;
+        const taxOn = await isCompanyTaxEnabled(invoice.companyId || data.companyId);
 
         const invoiceItems = data.items.map(item => {
+          const taxRate = gatedTaxRate(item.taxRate, taxOn);
           const lineTotal = item.quantity * item.unitPrice;
           const discountAmount = (lineTotal * (item.discount || 0)) / 100;
           const taxableAmount = lineTotal - discountAmount;
-          const taxAmount = (taxableAmount * (item.taxRate || 0)) / 100;
+          const taxAmount = (taxableAmount * taxRate) / 100;
           const total = taxableAmount + taxAmount;
           subtotal += lineTotal;
           totalDiscount += discountAmount;
@@ -1381,20 +1460,32 @@ class SalesInvoiceModel {
             quantity: item.quantity,
             unitPrice: item.unitPrice,
             discount: item.discount || 0,
-            taxRate: item.taxRate || 0,
+            taxRate,
             taxAmount,
             lineTotal: total,
             notes: item.notes || null
           };
         });
 
-        const grandTotal = subtotal - totalDiscount + totalTax;
+        const grandTotal = subtotal - totalDiscount + totalTax + extras.charges;
         updateData.subtotal = subtotal;
         updateData.discountTotal = totalDiscount;
         updateData.taxTotal = totalTax;
         updateData.grandTotal = grandTotal;
         updateData.outstanding = grandTotal - invoice.paidAmount;
         updateData.items = { create: invoiceItems };
+      } else if (
+        data.shippingCharges !== undefined ||
+        data.otherCharges !== undefined ||
+        data.roundOff !== undefined
+      ) {
+        const grandTotal =
+          (Number(invoice.subtotal) || 0) -
+          (Number(invoice.discountTotal) || 0) +
+          (Number(invoice.taxTotal) || 0) +
+          extras.charges;
+        updateData.grandTotal = grandTotal;
+        updateData.outstanding = grandTotal - (Number(invoice.paidAmount) || 0);
       }
 
       return await tx.salesInvoice.update({

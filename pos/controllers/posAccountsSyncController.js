@@ -395,6 +395,42 @@ async function syncOneRecord(tx, companyId, userId, rec) {
     return { clientId, status: 'success', cloudId: entry.id, cloudNumber: entry.entryNumber };
   }
 
+  if (type === 'receivable') {
+    const ar = await findOrCreateAr(tx, companyId, userId);
+    const inc = await findOrCreateIncomeAccount(tx, companyId, userId, category || 'Receivables');
+    const entry = await createPostedJe(tx, {
+      companyId,
+      userId,
+      locationId,
+      date,
+      description: description || `Receivable ${rec.partyName || rec.party || ''}`.trim(),
+      reference,
+      lines: [
+        { accountId: ar.id, debit: amount, credit: 0, description },
+        { accountId: inc.id, debit: 0, credit: amount, description },
+      ],
+    });
+    return { clientId, status: 'success', cloudId: entry.id, cloudNumber: entry.entryNumber };
+  }
+
+  if (type === 'payable') {
+    const ap = await findOrCreateAp(tx, companyId, userId);
+    const exp = await findOrCreateExpenseAccount(tx, companyId, userId, category || 'Payables');
+    const entry = await createPostedJe(tx, {
+      companyId,
+      userId,
+      locationId,
+      date,
+      description: description || `Payable ${rec.partyName || rec.party || ''}`.trim(),
+      reference,
+      lines: [
+        { accountId: exp.id, debit: amount, credit: 0, description },
+        { accountId: ap.id, debit: 0, credit: amount, description },
+      ],
+    });
+    return { clientId, status: 'success', cloudId: entry.id, cloudNumber: entry.entryNumber };
+  }
+
   if (type === 'supplier_payment') {
     const ap = await findOrCreateAp(tx, companyId, userId);
     const entry = await createPostedJe(tx, {
@@ -523,9 +559,83 @@ async function syncCashMovementRecord(companyId, userId, rec) {
   }
 }
 
+function ledgerClientId(rec) {
+  return String(rec.clientId || rec.id || rec.voucher || '').trim();
+}
+
+function ledgerAmount(rec) {
+  return money(rec.amount) || money(rec.debit) || money(rec.credit);
+}
+
+/** cash_bank rows are operational; map them onto the existing cash↔bank transfer path. */
+function normalizeAccountRecord(rec) {
+  const originalType = String(rec.type || '').toLowerCase();
+  const next = { ...rec, type: originalType, amount: ledgerAmount(rec) };
+  if (originalType !== 'cash_bank') return { originalType, record: next };
+  const account = String(rec.account || rec.method || 'Cash').toLowerCase();
+  const moneyIn = money(rec.debit) > 0;
+  const intoBank = account.includes('bank');
+  next.type = intoBank
+    ? (moneyIn ? 'deposit' : 'withdrawal')
+    : (moneyIn ? 'withdrawal' : 'deposit');
+  return { originalType, record: next };
+}
+
+async function saveAccountSnapshot(companyId, userId, rec, originalType, cloudId) {
+  const clientId = ledgerClientId(rec);
+  if (!clientId) return;
+  const debit = money(rec.debit);
+  const credit = money(rec.credit);
+  const amount = ledgerAmount(rec);
+  const data = {
+    type: originalType || String(rec.type || ''),
+    voucher: String(rec.voucher || clientId).slice(0, 120),
+    particular: String(rec.particular || rec.description || rec.notes || '').slice(0, 500),
+    account: String(rec.account || 'Cash').slice(0, 80),
+    method: String(rec.method || rec.paymentMethod || 'Cash').slice(0, 40),
+    category: String(rec.category || '').slice(0, 80),
+    party: String(rec.party || rec.partyName || '').slice(0, 160),
+    debit,
+    credit,
+    amount,
+    date: rec.date ? new Date(rec.date) : new Date(),
+    payload: rec,
+    journalEntryId: cloudId || null,
+    createdBy: userId,
+  };
+  await prisma.pOSAccountSync.upsert({
+    where: { companyId_clientId: { companyId, clientId } },
+    create: { clientId, companyId, ...data },
+    update: data,
+  });
+}
+
+function snapshotToLedger(row) {
+  const payload = row.payload && typeof row.payload === 'object' ? row.payload : {};
+  return {
+    clientId: row.clientId,
+    id: row.clientId,
+    voucher: row.voucher || payload.voucher || row.clientId,
+    particular: row.particular || payload.particular || payload.description || row.type,
+    description: row.particular || payload.description || '',
+    type: row.type,
+    account: row.account || payload.account || 'Cash',
+    method: row.method || payload.method || 'Cash',
+    category: row.category || payload.category || '',
+    party: row.party || payload.party || '',
+    debit: row.debit,
+    credit: row.credit,
+    amount: row.amount,
+    date: row.date,
+    syncStatus: 'synced',
+    cloudId: row.journalEntryId,
+  };
+}
+
 /**
  * POST /api/pos/accounts/sync
- * Body: { records: [...] }
+ * Body: { records: [...] } or { entries: [...] }
+ * Idempotent by clientId. A second push of the same row is skipped, not duplicated.
  */
 async function syncAccounts(req, res) {
   try {
@@ -534,22 +644,46 @@ async function syncAccounts(req, res) {
     if (!companyId) {
       return res.status(400).json({ success: false, message: 'Company ID required' });
     }
-    const records = Array.isArray(req.body?.records) ? req.body.records : [];
+    const records = Array.isArray(req.body?.records)
+      ? req.body.records
+      : Array.isArray(req.body?.entries)
+        ? req.body.entries
+        : [];
     if (!records.length) {
       return res.json({ success: true, data: { results: [], pushed: 0, skipped: 0, failed: 0 } });
     }
 
     const results = [];
-    for (const rec of records) {
+    for (const raw of records) {
+      const clientId = ledgerClientId(raw);
       try {
-        const type = String(rec.type || '').toLowerCase();
-        const result = CASH_MOVE_TYPES.has(type)
-          ? await syncCashMovementRecord(companyId, userId, rec)
-          : await prisma.$transaction(async (tx) => syncOneRecord(tx, companyId, userId, rec));
-        results.push(result);
+        const existingSnap = clientId
+          ? await prisma.pOSAccountSync.findUnique({
+              where: { companyId_clientId: { companyId, clientId } },
+            })
+          : null;
+        if (existingSnap) {
+          results.push({
+            clientId,
+            status: 'skipped',
+            message: 'Already synced',
+            cloudId: existingSnap.journalEntryId,
+          });
+          continue;
+        }
+
+        const { originalType, record } = normalizeAccountRecord(raw);
+        const postType = String(record.type || '').toLowerCase();
+        const result = CASH_MOVE_TYPES.has(postType)
+          ? await syncCashMovementRecord(companyId, userId, record)
+          : await prisma.$transaction(async (tx) => syncOneRecord(tx, companyId, userId, record));
+        if (result.status === 'success' || result.status === 'skipped') {
+          await saveAccountSnapshot(companyId, userId, { ...raw, clientId }, originalType, result.cloudId);
+        }
+        results.push({ ...result, clientId: result.clientId || clientId });
       } catch (err) {
         results.push({
-          clientId: String(rec.clientId || rec.id || ''),
+          clientId,
           status: 'failed',
           message: err.message || 'Sync failed',
         });
@@ -604,7 +738,7 @@ async function getAccountMappings(req, res) {
 
 /**
  * GET /api/pos/accounts/synced?since=ISO
- * Returns recently synced POS-ACC references (for Get-from-cloud awareness; does not delete local).
+ * Full operational ledger rows for every POS device on this company.
  */
 async function listSyncedRefs(req, res) {
   try {
@@ -612,12 +746,27 @@ async function listSyncedRefs(req, res) {
     if (!companyId) {
       return res.status(400).json({ success: false, message: 'Company ID required' });
     }
-    const since = req.query.since ? new Date(String(req.query.since)) : new Date(Date.now() - 30 * 86400000);
+    const since = req.query.since ? new Date(String(req.query.since)) : null;
+    const snaps = await prisma.pOSAccountSync.findMany({
+      where: {
+        companyId,
+        ...(since && !Number.isNaN(since.getTime()) ? { updatedAt: { gte: since } } : {}),
+      },
+      orderBy: { date: 'desc' },
+      take: 2000,
+    });
+    if (snaps.length) {
+      return res.json({ success: true, data: snaps.map(snapshotToLedger) });
+    }
+
+    const sinceDate = since && !Number.isNaN(since.getTime())
+      ? since
+      : new Date(Date.now() - 30 * 86400000);
     const jes = await prisma.journalEntry.findMany({
       where: {
         companyId,
         reference: { startsWith: REF_PREFIX },
-        updatedAt: { gte: since },
+        updatedAt: { gte: sinceDate },
       },
       select: {
         id: true,

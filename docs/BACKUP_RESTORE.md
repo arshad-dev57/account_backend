@@ -32,10 +32,11 @@ See `.env.example` section **Backup & Restore**.
 | Method | Path | Description |
 |--------|------|-------------|
 | GET | `/api/backups/companies` | Companies the user may back up |
-| POST | `/api/backups` | Queue company ZIP backup `{ companyIds, name? }` |
+| POST | `/api/backups` | Queue company ZIP backup `{ companyIds, name?, destination: "local"\|"cloud" }` |
 | GET | `/api/backups` | History + summary |
 | GET | `/api/backups/:id` | Job detail |
 | GET | `/api/backups/:id/download` | Stream ZIP (`Content-Disposition: attachment`) |
+| POST | `/api/backups/upload` | Upload a local ZIP (`multipart file`); registers it for restore |
 | POST | `/api/backups/:id/validate` | Checksum + format validation |
 | POST | `/api/backups/:id/restore` | Restore (`confirm: true`); creates pre-restore snapshot first |
 | DELETE | `/api/backups/:id` | Delete backup + storage object |
@@ -113,16 +114,33 @@ R2_BACKUP_BUCKET=bisonstechs-backups
 
 ### Company backup (customer ERP)
 
-1. ERP → **Users** → **Backup & Restore**
-2. Select companies (auto-selected if only one)
-3. **Create Backup**
-4. When **Completed**, click **Download** (browser save / File System Access API when available)
+Two destinations are available in **Settings → Backup & Restore**:
+
+1. **Local Backup** — creates the ZIP, then downloads it to the user’s computer for offline safekeeping. Restore later via **Restore from Local File**.
+2. **Cloud Backup** — creates the ZIP and keeps it on platform object storage (R2 / S3 / local bucket, same idea as SimpleBuckets). Restore anytime from Backup History without uploading a file.
+
+Steps:
+
+1. Select companies (auto-selected if only one)
+2. Click **Create & Download Local Backup** or **Save Cloud Backup**
+3. History shows destination (**Local** / **Cloud**) and storage provider for cloud jobs
 
 ### Safe restore (customer)
 
 1. Choose a completed backup → **Restore**
 2. Confirm warning
 3. System creates a **pre-restore snapshot**, then restores only authorized companies
+
+### Restore from a local file (cloud / live app)
+
+This works on the live cloud app:
+
+1. Earlier: create a backup and **Download** the ZIP to your computer / USB
+2. Later: **Settings → Backup & Restore → Restore from Computer**
+3. Select that ZIP → **Upload & Restore**
+4. Confirm the restore dialog
+
+The file is uploaded to private cloud storage, registered in backup history, then restored into the live PostgreSQL database for companies you are authorized to manage. A pre-restore snapshot is created first.
 
 ### Full DB restore (Super Admin)
 

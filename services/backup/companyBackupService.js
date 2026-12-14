@@ -185,7 +185,14 @@ async function processCompanyBackup(jobId) {
       },
     };
 
+    const existingMeta = job.metadataJson && typeof job.metadataJson === 'object'
+      ? job.metadataJson
+      : {};
+    const destination = String(existingMeta.destination || 'cloud').toLowerCase() === 'local'
+      ? 'local'
+      : 'cloud';
     const metadata = {
+      ...existingMeta,
       name: job.name,
       ownerUserId: job.ownerUserId,
       ownerEmail: job.ownerEmail,
@@ -193,7 +200,12 @@ async function processCompanyBackup(jobId) {
       selectedCompanyNames: companyMeta.map((c) => c.name),
       isPreRestoreSnapshot: job.isPreRestoreSnapshot,
       parentBackupId: job.parentBackupId,
+      destination,
+      keepInCloud: destination === 'cloud',
       notes: [
+        destination === 'local'
+          ? 'Local backup: download this ZIP to your computer for offline safekeeping.'
+          : 'Cloud backup: stored on platform backup storage (object bucket) for restore anytime.',
         'Passwords and OTP secrets are excluded from user records.',
         'Original IDs and foreign keys are preserved.',
         'Restore requires authorization for each company in this archive.',

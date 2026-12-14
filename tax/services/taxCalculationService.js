@@ -30,9 +30,12 @@ class TaxCalculationService {
     const persist = Boolean(transactionId);
     const profile = await this.getCompanyProfile(companyId);
 
-    if (!profile?.taxEnabled) {
+    // Unconfigured (no profile) or explicitly disabled → no tax / no ledger rows
+    if (!profile || profile.taxEnabled === false) {
       const itemTaxes = (items || []).map((item) => {
-        const lineTotal = (item.quantity || 0) * (item.unitPrice || 0);
+        const discountPct = Number(item.discount || item.discountPercent || 0);
+        const gross = (item.quantity || 0) * (item.unitPrice || 0);
+        const lineTotal = gross - gross * (discountPct / 100);
         return {
           productId: item.productId,
           quantity: item.quantity,
@@ -314,64 +317,72 @@ class TaxCalculationService {
   /**
    * Calculate tax for a single item
    */
+  /**
+   * Product-specific > category-specific > general rules.
+   * Avoids the old OR-null bug that made every rule match every item.
+   */
+  filterRulesForItem(taxRules, item) {
+    const productMatches = taxRules.filter((rule) => rule.productId && rule.productId === item.productId);
+    if (productMatches.length) return productMatches;
+
+    const categoryMatches = taxRules.filter(
+      (rule) => !rule.productId && rule.productCategoryId && rule.productCategoryId === item.categoryId
+    );
+    if (categoryMatches.length) return categoryMatches;
+
+    return taxRules.filter((rule) => !rule.productId && !rule.productCategoryId);
+  }
+
+  resolveExemptionPercentage(taxType, exemptionAllowed, customerExemptions, productExemption) {
+    if (!exemptionAllowed) return 0;
+    let exemptionPercentage = 0;
+
+    // Prefer explicit tax-type match; otherwise any active customer exemption applies.
+    const typed = customerExemptions.find((e) =>
+      e.exemptionType?.code && taxType?.code && e.exemptionType.code === taxType.code
+    );
+    const customerExemption = typed || customerExemptions[0];
+    if (customerExemption?.exemptionType?.percentage != null) {
+      exemptionPercentage = customerExemption.exemptionType.percentage;
+    }
+    if (productExemption?.exemptionType?.percentage != null) {
+      exemptionPercentage = Math.max(exemptionPercentage, productExemption.exemptionType.percentage);
+    }
+    return Math.min(100, Math.max(0, exemptionPercentage));
+  }
+
   async calculateItemTax(item, taxRules, customerExemptions, productExemptions, jurisdiction, currency, defaultPricingModel = 'exclusive') {
     const { productId, quantity, unitPrice, pricingModel = defaultPricingModel } = item;
-    
-    // Find applicable rules for this item
-    const applicableRules = taxRules.filter(rule => 
-      !rule.productId || rule.productId === productId ||
-      !rule.productCategoryId || rule.productCategoryId === item.categoryId
-    );
+    const discountPct = Number(item.discount || item.discountPercent || 0);
+    const applicableRules = this.filterRulesForItem(taxRules, item);
+    const productExemption = productExemptions.find((e) => e.productId === productId);
 
-    // Check for product exemption
-    const productExemption = productExemptions.find(e => e.productId === productId);
-    
-    // Calculate line total before tax
-    const lineTotal = quantity * unitPrice;
-    
+    const gross = (Number(quantity) || 0) * (Number(unitPrice) || 0);
+    const discountAmount = gross * (discountPct / 100);
+    const lineTotal = gross - discountAmount;
     const taxCalculations = [];
 
     for (const rule of applicableRules) {
       const { taxRate, exemptionAllowed } = rule;
       const { taxType } = taxRate;
-      
-      // Check if exemption applies
-      let exemptionPercentage = 0;
-      
-      if (exemptionAllowed) {
-        // Check customer exemption for this tax type
-        const customerExemption = customerExemptions.find(e => 
-          e.exemptionType.code === taxType.code
-        );
-        
-        if (customerExemption) {
-          exemptionPercentage = customerExemption.exemptionType.percentage;
-        }
-        
-        // Check product exemption
-        if (productExemption) {
-          exemptionPercentage = Math.max(exemptionPercentage, productExemption.exemptionType.percentage);
-        }
-      }
+      const exemptionPercentage = this.resolveExemptionPercentage(
+        taxType,
+        exemptionAllowed,
+        customerExemptions,
+        productExemption
+      );
 
-      // Calculate taxable amount
-      let taxableAmount = lineTotal;
-      taxableAmount = taxableAmount * (1 - exemptionPercentage / 100);
-
-      // Calculate tax based on pricing model
+      const taxableAmount = lineTotal * (1 - exemptionPercentage / 100);
       let taxAmount = 0;
-      
+
       if (pricingModel === 'inclusive') {
-        // Tax-inclusive: calculate tax backwards
-        // Formula: tax = (price * rate) / (1 + rate)
+        // Extract tax from the exempted taxable amount (not the pre-exemption gross).
         const divisor = 1 + (taxRate.rate / 100);
-        taxAmount = (lineTotal * (taxRate.rate / 100)) / divisor;
+        taxAmount = divisor > 0 ? taxableAmount - taxableAmount / divisor : 0;
       } else {
-        // Tax-exclusive: calculate tax normally
         taxAmount = taxableAmount * (taxRate.rate / 100);
       }
 
-      // Apply rounding based on jurisdiction rules
       taxAmount = this.roundTaxAmount(taxAmount, jurisdiction);
 
       taxCalculations.push({
@@ -382,10 +393,11 @@ class TaxCalculationService {
         taxRate: taxRate.rate,
         taxableAmount,
         exemptionPercentage,
-        exemptionAmount: (lineTotal - taxableAmount),
+        exemptionAmount: lineTotal - taxableAmount,
         taxAmount,
         isCompound: taxType.isCompound,
-        pricingModel: rule.pricingModel
+        compoundOn: rule.compoundOn || null,
+        pricingModel: rule.pricingModel || pricingModel
       });
     }
 
@@ -395,6 +407,7 @@ class TaxCalculationService {
       productId,
       quantity,
       unitPrice,
+      discountPercent: discountPct,
       lineTotal,
       pricingModel,
       taxCalculations,
@@ -413,22 +426,21 @@ class TaxCalculationService {
       for (const taxCalc of itemTax.taxCalculations) {
         if (!taxCalc.isCompound || !taxCalc.compoundOn) continue;
 
-        // Find the base tax to compound on
-        const baseTax = itemTax.taxCalculations.find(t => t.taxTypeCode === taxCalc.compoundOn);
-        
-        if (baseTax) {
-          // Calculate compound tax on the base tax amount
-          const compoundAmount = baseTax.taxAmount * (taxCalc.taxRate / 100);
-          
-          compoundTaxes.push({
-            productId: itemTax.productId,
-            baseTaxId: baseTax.taxRateId,
-            compoundTaxId: taxCalc.taxRateId,
-            baseTaxAmount: baseTax.taxAmount,
-            compoundRate: taxCalc.taxRate,
-            compoundAmount: this.roundTaxAmount(compoundAmount, jurisdiction)
-          });
-        }
+        const baseTax = itemTax.taxCalculations.find(
+          (t) => t.taxTypeCode === taxCalc.compoundOn || t.taxRateId === taxCalc.compoundOn
+        );
+        if (!baseTax) continue;
+
+        const compoundAmount = baseTax.taxAmount * (taxCalc.taxRate / 100);
+        compoundTaxes.push({
+          productId: itemTax.productId,
+          baseTaxId: baseTax.taxRateId,
+          compoundTaxId: taxCalc.taxRateId,
+          compoundTaxTypeId: taxCalc.taxTypeId,
+          baseTaxAmount: baseTax.taxAmount,
+          compoundRate: taxCalc.taxRate,
+          compoundAmount: this.roundTaxAmount(compoundAmount, jurisdiction)
+        });
       }
     }
 
@@ -527,13 +539,14 @@ class TaxCalculationService {
       }
     }
 
-    // Record compound taxes
+    // Record compound taxes (taxTypeId must be a TaxType id, not a TaxRate id)
     for (const compoundTax of compoundTaxes) {
+      if (!compoundTax.compoundTaxTypeId || !compoundTax.compoundTaxId) continue;
       taxTransactions.push({
         transactionId,
         transactionType,
         jurisdictionId: jurisdiction?.id,
-        taxTypeId: compoundTax.compoundTaxId,
+        taxTypeId: compoundTax.compoundTaxTypeId,
         taxRateId: compoundTax.compoundTaxId,
         taxableAmount: compoundTax.baseTaxAmount,
         taxRate: compoundTax.compoundRate,
@@ -594,7 +607,7 @@ class TaxCalculationService {
     });
   }
 
-  async recordFromDocument({ companyId, transactionId, transactionType, items, customerId, currency }) {
+  async recordFromDocument({ companyId, transactionId, transactionType, items, customerId, currency, shippingAddress, billingAddress }) {
     try {
       await this.calculateTax({
         items: (items || []).map((item) => ({
@@ -602,9 +615,12 @@ class TaxCalculationService {
           categoryId: item.categoryId,
           quantity: item.quantity,
           unitPrice: item.unitPrice,
+          discount: item.discount || item.discountPercent || 0,
           pricingModel: item.pricingModel || 'exclusive'
         })),
         customer: customerId ? { id: customerId } : null,
+        shippingAddress,
+        billingAddress,
         companyId,
         transactionType,
         transactionId,

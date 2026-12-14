@@ -255,6 +255,51 @@ const getSale = async (req, res) => {
   }
 };
 
+// @desc  List POS returns for this company (every device)
+// @route GET /api/pos/returns
+const listReturns = async (req, res) => {
+  try {
+    const companyId = req.user.companyId;
+    const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
+    const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 200, 1), 500);
+    const skip = (page - 1) * limit;
+    const rows = await prisma.pOSReturn.findMany({
+      where: { companyId },
+      orderBy: { createdAt: 'desc' },
+      skip,
+      take: limit,
+      include: {
+        items: {
+          include: { product: { select: { id: true, name: true, sku: true } } },
+        },
+        originalSale: { select: { id: true, invoiceNumber: true } },
+      },
+    });
+    const data = rows.map((r) => ({
+      id: r.id,
+      returnNumber: r.returnNumber,
+      saleId: r.originalSaleId,
+      originalSaleId: r.originalSaleId,
+      invoiceNumber: r.originalSale?.invoiceNumber || '',
+      refundMethod: r.refundMethod,
+      reason: r.reason,
+      totalRefund: r.refundedAmount,
+      grandTotal: r.grandTotal,
+      createdAt: r.createdAt,
+      items: (r.items || []).map((i) => ({
+        productId: i.productId,
+        name: i.product?.name || '',
+        sku: i.product?.sku || '',
+        quantity: i.quantity,
+        unitPrice: i.unitPrice,
+      })),
+    }));
+    res.json({ success: true, data, page, limit });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+};
+
 // @desc  Process Return (manager/admin only)
 // @route POST /api/pos/returns
 const processReturn = async (req, res) => {
@@ -946,6 +991,6 @@ const getShiftReport = async (req, res) => {
 
 module.exports = {
   completeSale, syncSales, holdSale, getHeldSales, deleteHeldSale,
-  listSales, lookupSale, getSale, processReturn, getDailyReport, searchProducts, getProductByBarcode, getAuditLogs,
+  listSales, lookupSale, getSale, listReturns, processReturn, getDailyReport, searchProducts, getProductByBarcode, getAuditLogs,
   convertToInvoice, voidSale, verifyManager, getShiftReport
 };

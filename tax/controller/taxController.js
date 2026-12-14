@@ -875,8 +875,8 @@ const setTaxEnabled = async (req, res) => {
       success: true,
       data: profile,
       message: enabled
-        ? 'Taxation is now ON across POS, sales, purchases, inventory and accounting.'
-        : 'Taxation is now OFF. Tax will not be calculated or shown in any document flow.'
+        ? 'Taxation is now ON for sales and purchase invoices and the tax ledger.'
+        : 'Taxation is now OFF. Sales and purchase invoices will not add tax until you switch it on.'
     });
   } catch (error) {
     console.error('Set tax enabled error:', error);

@@ -14,6 +14,28 @@ const {
 const {
   findOrCreateInventoryAccount,
 } = require('../services/stockAccountingService');
+const { isCompanyTaxEnabled } = require('../../tax/utils/companyTaxGate');
+
+function gatedTaxRate(rate, taxOn) {
+  if (!taxOn) return 0;
+  return Math.max(0, Number(rate) || 0);
+}
+
+/** When company tax is off, strip tax from already-built invoice lines. */
+function stripTaxFromLines(lines, taxOn) {
+  if (taxOn) return lines;
+  return (lines || []).map((line) => {
+    const discount = Number(line.discount) || 0;
+    const gross = (Number(line.quantity) || 0) * (Number(line.unitPrice) || 0);
+    const taxable = gross - (gross * discount) / 100;
+    return {
+      ...line,
+      taxRate: 0,
+      taxAmount: 0,
+      lineTotal: taxable,
+    };
+  });
+}
 
 /**
  * Prefer historical FX from PO/GRN; else resolve via supplier / explicit body.
@@ -911,6 +933,7 @@ class PurchaseInvoiceModel {
       let totalDiscount = 0;
       let totalTax = 0;
       const invoiceItems = [];
+      const taxOn = await isCompanyTaxEnabled(data.companyId);
 
       const builtItems = await buildInvoiceItemsFromGrns(
         tx,
@@ -918,7 +941,10 @@ class PurchaseInvoiceModel {
         data.companyId
       );
 
-      for (const line of applyLineOverrides(builtItems, data.items)) {
+      for (const line of stripTaxFromLines(
+        applyLineOverrides(builtItems, data.items),
+        taxOn
+      )) {
         subtotal += line.quantity * line.unitPrice;
         totalDiscount += (line.quantity * line.unitPrice * (line.discount || 0)) / 100;
         totalTax += line.taxAmount || 0;
@@ -1268,6 +1294,9 @@ class PurchaseInvoiceModel {
         throw new Error('Invoice must have at least one item');
       }
 
+      const taxOn = await isCompanyTaxEnabled(data.companyId);
+      invoiceItems = stripTaxFromLines(invoiceItems, taxOn);
+
       let subtotal = 0;
       let totalDiscount = 0;
       let totalTax = 0;
@@ -1471,7 +1500,11 @@ class PurchaseInvoiceModel {
         })
         .filter(item => item !== null);
 
-      const invoiceItems = applyLineOverrides(builtPoItems, data.items);
+      const taxOn = await isCompanyTaxEnabled(data.companyId);
+      const invoiceItems = stripTaxFromLines(
+        applyLineOverrides(builtPoItems, data.items),
+        taxOn
+      );
 
       for (const line of invoiceItems) {
         const gross = line.quantity * line.unitPrice;
@@ -1618,6 +1651,7 @@ class PurchaseInvoiceModel {
       let totalDiscount = 0;
       let totalTax = 0;
       const invoiceItems = [];
+      const taxOn = await isCompanyTaxEnabled(data.companyId);
 
       for (const raw of rawItems) {
         const product = productById.get(raw.productId);
@@ -1633,7 +1667,7 @@ class PurchaseInvoiceModel {
           throw new Error(`Invalid unit price for ${product.name}`);
         }
         const discount = Math.min(100, Math.max(0, finiteNumber(raw.discount)));
-        const taxRate = Math.max(0, finiteNumber(raw.taxRate));
+        const taxRate = gatedTaxRate(raw.taxRate, taxOn);
 
         const gross = quantity * unitPrice;
         const discountAmount = (gross * discount) / 100;
@@ -2054,12 +2088,14 @@ class PurchaseInvoiceModel {
         await tx.purchaseInvoiceItem.deleteMany({ where: { invoiceId: id } });
 
         let subtotal = 0, totalDiscount = 0, totalTax = 0;
+        const taxOn = await isCompanyTaxEnabled(invoice.companyId);
 
         const invoiceItems = data.items.map(item => {
+          const taxRate = gatedTaxRate(item.taxRate, taxOn);
           const lineTotal = item.quantity * item.unitPrice;
           const discountAmount = (lineTotal * (item.discount || 0)) / 100;
           const taxableAmount = lineTotal - discountAmount;
-          const taxAmount = (taxableAmount * (item.taxRate || 0)) / 100;
+          const taxAmount = (taxableAmount * taxRate) / 100;
           const total = taxableAmount + taxAmount;
           subtotal += lineTotal;
           totalDiscount += discountAmount;
@@ -2071,7 +2107,7 @@ class PurchaseInvoiceModel {
             quantity: item.quantity,
             unitPrice: item.unitPrice,
             discount: item.discount || 0,
-            taxRate: item.taxRate || 0,
+            taxRate,
             taxAmount: taxAmount,
             lineTotal: total,
             notes: item.notes || null,

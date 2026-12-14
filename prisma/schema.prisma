@@ -5975,6 +5975,12 @@ model SalesInvoice {
   billingAddress  Json?   @map("billing_address")
   shippingAddress Json?   @map("shipping_address")
 
+  /// Manual | FromOrder | FromDelivery | MultiSource
+  invoiceType     String  @default("Standard") @map("invoice_type")
+  referenceNo     String? @map("reference_no")
+  shippingMethod  String? @map("shipping_method")
+  deliveryTerms   String? @map("delivery_terms")
+
   invoiceDate  DateTime @default(now()) @map("invoice_date")
   dueDate      DateTime @map("due_date")
   paymentTerms String   @default("Net 30") @map("payment_terms")
@@ -5982,6 +5988,9 @@ model SalesInvoice {
   subtotal      Float @default(0)
   discountTotal Float @default(0) @map("discount_total")
   taxTotal      Float @default(0) @map("tax_total")
+  shippingCharges Float @default(0) @map("shipping_charges")
+  otherCharges    Float @default(0) @map("other_charges")
+  roundOff        Float @default(0) @map("round_off")
   grandTotal    Float @default(0) @map("grand_total")
   paidAmount    Float @default(0) @map("paid_amount")
   outstanding   Float @default(0)
@@ -5991,6 +6000,7 @@ model SalesInvoice {
 
   notes           String? @map("notes")
   termsConditions String? @map("terms_conditions")
+  internalNotes   String? @map("internal_notes")
 
   postedAt    DateTime? @map("posted_at")
   paidAt      DateTime? @map("paid_at")
@@ -6502,6 +6512,35 @@ model POSReturn {
   @@index([shiftId])
   @@index([companyId])
   @@map("pos_returns")
+}
+
+/// Operational POS ledger rows (expense, income, receivable, payable, cash/bank).
+/// Idempotent per company + clientId so every mobile can push and pull the same books.
+model POSAccountSync {
+  id             String   @id @default(uuid())
+  clientId       String   @map("client_id")
+  companyId      String   @map("company_id")
+  type           String
+  voucher        String   @default("")
+  particular     String   @default("")
+  account        String   @default("")
+  method         String   @default("Cash")
+  category       String   @default("")
+  party          String   @default("")
+  debit          Float    @default(0)
+  credit         Float    @default(0)
+  amount         Float    @default(0)
+  date           DateTime @default(now())
+  payload        Json?
+  journalEntryId String?  @map("journal_entry_id")
+  createdBy      String   @map("created_by")
+  createdAt      DateTime @default(now()) @map("created_at")
+  updatedAt      DateTime @updatedAt @map("updated_at")
+
+  @@unique([companyId, clientId])
+  @@index([companyId])
+  @@index([date])
+  @@map("pos_account_syncs")
 }
 
 model POSReturnItem {

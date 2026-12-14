@@ -1,9 +1,14 @@
 'use strict';
 
+const fsp = require('fs/promises');
 const prisma = require('../prisma/client');
 const storage = require('../services/backup/backupObjectStorage');
 const { enqueueJobProcessing, serializeJob, expireOldBackups } = require('../services/backup/backupJobProcessor');
-const { restoreCompanyBackup, validateBackupJobFile } = require('../services/backup/companyRestoreService');
+const {
+  restoreCompanyBackup,
+  validateBackupJobFile,
+  registerUploadedCompanyBackup,
+} = require('../services/backup/companyRestoreService');
 const {
   getAccessibleCompaniesForBackup,
   assertCompaniesAuthorized,
@@ -22,6 +27,16 @@ function clientError(res, err) {
     code: err.code,
     unauthorized: err.unauthorized,
   });
+}
+
+function resolveDestination(job) {
+  const meta = job?.metadataJson && typeof job.metadataJson === 'object' ? job.metadataJson : {};
+  const value = String(meta.destination || meta.source || '').toLowerCase();
+  if (value === 'local' || value === 'local_upload') return 'local';
+  if (value === 'cloud') return 'cloud';
+  // Uploaded from computer restores → treat as local file origin
+  if (meta.source === 'local_upload') return 'local';
+  return 'cloud';
 }
 
 function formatJob(job) {
@@ -45,6 +60,8 @@ function formatJob(job) {
       companyName: c.companyName,
     })),
     isPreRestoreSnapshot: s.isPreRestoreSnapshot,
+    destination: resolveDestination(s),
+    storageProvider: s.storageProvider || null,
   };
 }
 
@@ -95,10 +112,14 @@ async function createCompanyBackup(req, res) {
       });
     }
 
+    const destination = String(req.body?.destination || 'cloud').toLowerCase() === 'local'
+      ? 'local'
+      : 'cloud';
     const stamp = new Date().toISOString().slice(0, 10);
+    const label = destination === 'local' ? 'Local Backup' : 'Cloud Backup';
     const name = req.body?.name
-      || `Company Backup ${stamp} (${selected.map((c) => c.name).join(', ')})`;
-    const fileName = `Bisonstechs_Backup_${stamp}.zip`;
+      || `${label} ${stamp} (${selected.map((c) => c.name).join(', ')})`;
+    const fileName = `Bisonstechs_${destination === 'local' ? 'Local' : 'Cloud'}_Backup_${stamp}.zip`;
 
     const job = await prisma.backupJob.create({
       data: {
@@ -110,7 +131,13 @@ async function createCompanyBackup(req, res) {
         ownerEmail: req.user.email,
         ownerCompanyId: selected[0]?.id || null,
         erpVersion: process.env.ERP_VERSION || '1.0.0',
-        progressMessage: 'Queued',
+        progressMessage: destination === 'local'
+          ? 'Queued local backup (will be ready to download)'
+          : 'Queued cloud backup (saving to platform storage)',
+        metadataJson: {
+          destination,
+          keepInCloud: destination === 'cloud',
+        },
         companies: {
           create: selected.map((c) => ({
             companyId: c.id,
@@ -127,14 +154,20 @@ async function createCompanyBackup(req, res) {
       actorUserId: req.user.id,
       actorEmail: req.user.email,
       req,
-      details: { companyIds, retentionDays: DEFAULT_COMPANY_RETENTION_DAYS },
+      details: {
+        companyIds,
+        destination,
+        retentionDays: DEFAULT_COMPANY_RETENTION_DAYS,
+      },
     });
 
     enqueueJobProcessing(job.id);
 
     return res.status(202).json({
       success: true,
-      message: 'Backup queued',
+      message: destination === 'local'
+        ? 'Local backup queued — download will start when it completes'
+        : 'Cloud backup queued — it will be saved on platform backup storage',
       data: { job: formatJob(job) },
     });
   } catch (err) {
@@ -384,6 +417,92 @@ async function deleteCompanyBackup(req, res) {
   }
 }
 
+/** POST /api/backups/upload — register a local ZIP so it can be restored */
+async function uploadCompanyBackup(req, res) {
+  try {
+    if (!req.file?.path) {
+      return res.status(400).json({
+        success: false,
+        message: 'Select a backup ZIP file from your computer',
+      });
+    }
+
+    const originalName = req.file.originalname || '';
+    if (!originalName.toLowerCase().endsWith('.zip') && req.file.mimetype !== 'application/zip'
+      && req.file.mimetype !== 'application/x-zip-compressed') {
+      await fsp.unlink(req.file.path).catch(() => {});
+      return res.status(400).json({
+        success: false,
+        message: 'Only Bisonstechs backup ZIP files are supported',
+      });
+    }
+
+    await checkCreateRateLimit(req.user.id);
+    const accessible = await getAccessibleCompaniesForBackup(req.user);
+    if (!accessible.length) {
+      await fsp.unlink(req.file.path).catch(() => {});
+      return res.status(403).json({
+        success: false,
+        message: 'No companies available for backup restore',
+      });
+    }
+
+    const result = await registerUploadedCompanyBackup({
+      localZipPath: req.file.path,
+      originalFileName: originalName,
+      ownerUserId: req.user.id,
+      ownerEmail: req.user.email,
+      authorizedCompanyIds: accessible.map((c) => c.id),
+    });
+
+    // Ensure uploaded local files are labeled as local destination in history
+    const labeled = await prisma.backupJob.update({
+      where: { id: result.job.id },
+      data: {
+        metadataJson: {
+          ...((result.job.metadataJson && typeof result.job.metadataJson === 'object')
+            ? result.job.metadataJson
+            : {}),
+          destination: 'local',
+          source: 'local_upload',
+          originalFileName: originalName,
+        },
+      },
+      include: { companies: true },
+    });
+
+    await writeAudit({
+      backupJobId: labeled.id,
+      action: 'CREATE',
+      actorUserId: req.user.id,
+      actorEmail: req.user.email,
+      req,
+      details: {
+        source: 'local_upload',
+        destination: 'local',
+        originalFileName: originalName,
+        companyIds: result.companies.map((c) => c.id),
+        unauthorizedCompanyIds: result.unauthorizedCompanyIds,
+      },
+    });
+
+    return res.status(201).json({
+      success: true,
+      message: 'Backup file uploaded. You can restore it from history.',
+      data: {
+        job: formatJob(labeled),
+        unauthorizedCompanyIds: result.unauthorizedCompanyIds,
+      },
+    });
+  } catch (err) {
+    return clientError(res, err);
+  } finally {
+    if (req.file?.path) {
+      await fsp.unlink(req.file.path).catch(() => {});
+    }
+  }
+}
+
 /** POST /api/backups/:id/validate */
 async function validateCompanyBackup(req, res) {
   try {
@@ -416,6 +535,7 @@ module.exports = {
   listCompanyBackups,
   getCompanyBackup,
   downloadCompanyBackup,
+  uploadCompanyBackup,
   restoreCompanyBackupHandler,
   deleteCompanyBackup,
   validateCompanyBackup,

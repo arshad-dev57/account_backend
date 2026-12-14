@@ -861,11 +861,64 @@ class POSSaleModel {
   }
 
   static async batchSync(transactions, companyId, createdBy) {
+    async function resolveOpenShiftId(shiftId) {
+      if (shiftId && !String(shiftId).startsWith('local-shift-')) {
+        const known = await prisma.pOSShift.findFirst({
+          where: { id: String(shiftId), companyId },
+          select: { id: true },
+        });
+        if (known) return known.id;
+      }
+      const active = await prisma.pOSShift.findFirst({
+        where: { cashierId: createdBy, companyId, status: 'Open' },
+        select: { id: true },
+      });
+      if (active) return active.id;
+      const terminal = await prisma.pOSTerminal.findFirst({
+        where: { companyId, isDeleted: false, isActive: true },
+        orderBy: { createdAt: 'asc' },
+        select: { id: true },
+      });
+      if (!terminal) {
+        throw new Error('No POS terminal configured. Create a terminal before syncing returns.');
+      }
+      const created = await prisma.pOSShift.create({
+        data: {
+          cashierId: createdBy,
+          companyId,
+          terminalId: terminal.id,
+          status: 'Open',
+          openingCash: 0,
+          openedAt: new Date(),
+        },
+      });
+      return created.id;
+    }
+
     const results = [];
     for (const tx of transactions) {
       try {
         if (String(tx.type || '').toUpperCase() === 'RETURN') {
-          const originalSaleId = tx.originalSaleId || tx.saleId;
+          let originalSaleId = tx.originalSaleId || tx.saleId;
+          if (!originalSaleId && tx.invoiceNumber) {
+            const byInvoice = await prisma.pOSSale.findFirst({
+              where: { invoiceNumber: String(tx.invoiceNumber).trim(), companyId },
+              select: { id: true },
+            });
+            if (byInvoice) originalSaleId = byInvoice.id;
+          } else if (originalSaleId) {
+            const known = await prisma.pOSSale.findFirst({
+              where: { id: String(originalSaleId), companyId },
+              select: { id: true },
+            });
+            if (!known && tx.invoiceNumber) {
+              const byInvoice = await prisma.pOSSale.findFirst({
+                where: { invoiceNumber: String(tx.invoiceNumber).trim(), companyId },
+                select: { id: true },
+              });
+              if (byInvoice) originalSaleId = byInvoice.id;
+            }
+          }
           if (!originalSaleId) throw new Error('Return is missing originalSaleId/saleId');
           const returnItems = (tx.returnItems || tx.items || []).map((ri) => ({
             productId: ri.productId,
@@ -888,6 +941,7 @@ class POSSaleModel {
             continue;
           }
 
+          const shiftId = await resolveOpenShiftId(tx.shiftId);
           const result = await POSSaleModel.processReturn({
             originalSaleId,
             returnItems,
@@ -896,7 +950,7 @@ class POSSaleModel {
             approvedBy: createdBy,
             companyId,
             createdBy,
-            shiftId: tx.shiftId,
+            shiftId,
           });
           results.push({
             id: tx.id,

@@ -51,6 +51,7 @@ router.post ('/sales/:id/convert-to-invoice', protect, saleCtrl.convertToInvoice
 router.post ('/sales/:id/void',   protect, saleCtrl.voidSale);
 
 // ─── Returns ──────────────────────────────────────────────────────────────────
+router.get ('/returns', protect, saleCtrl.listReturns);
 router.post('/returns', protect, saleCtrl.processReturn);
 
 // ─── Restaurant orders (Flow #2 — pick app / kitchen / counter via API) ────────

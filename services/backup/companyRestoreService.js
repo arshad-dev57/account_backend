@@ -628,9 +628,142 @@ async function validateBackupJobFile(backupJobId) {
   }
 }
 
+/**
+ * Inspect a local company-backup ZIP without registering it.
+ * Returns companies listed in the archive.
+ */
+async function inspectLocalBackupZip(localZipPath) {
+  const workDir = path.join(tmpDir(), `inspect-${Date.now()}`);
+  await fsp.mkdir(workDir, { recursive: true });
+  try {
+    const extractDir = path.join(workDir, 'extracted');
+    await extractBackupZip(localZipPath, extractDir);
+    const { manifest, metadata } = await validateExtractedBackup(extractDir);
+    const companies = Array.isArray(manifest.companies) && manifest.companies.length
+      ? manifest.companies.map((c) => ({
+          id: String(c.id || c.companyId),
+          name: String(c.name || c.companyName || c.id || 'Company'),
+        }))
+      : (metadata?.selectedCompanyIds || []).map((id, index) => ({
+          id: String(id),
+          name: String(metadata?.selectedCompanyNames?.[index] || id),
+        }));
+    if (!companies.length) {
+      throw new Error('Backup archive does not list any companies');
+    }
+    const checksum = await sha256File(localZipPath);
+    return { manifest, metadata, companies, checksum };
+  } finally {
+    await fsp.rm(workDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+/**
+ * Register a locally uploaded company-backup ZIP as a COMPLETED BackupJob
+ * so it can be restored through the normal restore flow.
+ */
+async function registerUploadedCompanyBackup({
+  localZipPath,
+  originalFileName,
+  ownerUserId,
+  ownerEmail,
+  authorizedCompanyIds,
+}) {
+  const inspected = await inspectLocalBackupZip(localZipPath);
+  const authSet = new Set((authorizedCompanyIds || []).map(String));
+  const companies = inspected.companies.filter((c) => authSet.has(String(c.id)));
+  if (!companies.length) {
+    const err = new Error(
+      'This backup contains companies you are not authorized to restore'
+    );
+    err.status = 403;
+    err.code = 'BACKUP_UPLOAD_FORBIDDEN';
+    throw err;
+  }
+
+  const stamp = new Date().toISOString().slice(0, 10);
+  const safeName = String(originalFileName || '')
+    .replace(/[^\w.\-]+/g, '_')
+    .replace(/_+/g, '_')
+    .slice(0, 120) || `Bisonstechs_Uploaded_${stamp}.zip`;
+  const fileName = safeName.toLowerCase().endsWith('.zip') ? safeName : `${safeName}.zip`;
+
+  const job = await prisma.backupJob.create({
+    data: {
+      backupType: 'COMPANY',
+      status: 'PROCESSING',
+      name: `Uploaded backup ${stamp}`,
+      fileName,
+      ownerUserId,
+      ownerEmail,
+      ownerCompanyId: companies[0].id,
+      formatVersion: String(inspected.manifest.formatVersion || BACKUP_FORMAT_VERSION),
+      erpVersion: inspected.manifest.erpVersion || null,
+      progressPercent: 50,
+      progressMessage: 'Uploading imported backup file',
+      manifestJson: inspected.manifest,
+      metadataJson: {
+        ...(inspected.metadata || {}),
+        source: 'local_upload',
+        originalFileName: originalFileName || fileName,
+      },
+      companies: {
+        create: companies.map((c) => ({
+          companyId: c.id,
+          companyName: c.name,
+        })),
+      },
+    },
+    include: { companies: true },
+  });
+
+  try {
+    const storageKey = `company/${ownerUserId || 'system'}/${job.id}/${fileName}`;
+    const uploaded = await storage.uploadFile(localZipPath, storageKey, 'application/zip');
+    const retentionDays = Number(process.env.BACKUP_COMPANY_RETENTION_DAYS || 90);
+    const expiresAt = new Date(Date.now() + retentionDays * 24 * 60 * 60 * 1000);
+
+    const completed = await prisma.backupJob.update({
+      where: { id: job.id },
+      data: {
+        status: 'COMPLETED',
+        storageKey: uploaded.key,
+        storageProvider: uploaded.provider,
+        fileSizeBytes: BigInt(uploaded.sizeBytes),
+        checksumSha256: inspected.checksum,
+        progressPercent: 100,
+        progressMessage: 'Uploaded from local computer',
+        completedAt: new Date(),
+        expiresAt,
+      },
+      include: { companies: true },
+    });
+
+    return {
+      job: completed,
+      companies,
+      unauthorizedCompanyIds: inspected.companies
+        .filter((c) => !authSet.has(String(c.id)))
+        .map((c) => c.id),
+    };
+  } catch (err) {
+    await prisma.backupJob.update({
+      where: { id: job.id },
+      data: {
+        status: 'FAILED',
+        errorMessage: err.message,
+        progressMessage: 'Upload registration failed',
+      },
+    }).catch(() => {});
+    throw err;
+  }
+}
+
 module.exports = {
   restoreCompanyBackup,
   validateBackupJobFile,
+  inspectLocalBackupZip,
+  registerUploadedCompanyBackup,
   extractBackupZip,
   validateExtractedBackup,
   wipeCompanyDataKeepShell,
