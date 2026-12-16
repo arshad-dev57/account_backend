@@ -113,13 +113,13 @@ const LINK_TARGETS = {
   product: {
     model: 'product',
     column: 'name',
-    extraCols: ['sku', 'stockUnitName'],
+    extraCols: ['sku', 'stockUnitName', 'costPrice'],
     compose: (row) => (row.sku ? `${row.name} (${row.sku})` : row.name)
   },
   bom: {
     model: 'manufacturingBOM',
     column: 'bomNumber',
-    extraCols: ['productName', 'productId', 'status', 'routingId'],
+    extraCols: ['productName', 'productId', 'status', 'routingId', 'quantity', 'isDefault'],
     compose: (row) => {
       const base = row.productName ? `${row.bomNumber} · ${row.productName}` : row.bomNumber;
       return row.status && row.status !== 'Active' ? `${base} (${row.status})` : base;
@@ -145,9 +145,15 @@ const LINK_TARGETS = {
   'work-order': {
     model: 'manufacturingProductionOrder',
     column: 'orderNumber',
-    extraCols: ['productName', 'productId', 'bomId', 'routingId', 'plannedQuantity', 'status'],
+    extraCols: ['productName', 'productId', 'bomId', 'routingId', 'plannedQuantity', 'status', 'salesOrderReference'],
     compose: (row) =>
       row.productName ? `${row.orderNumber} · ${row.productName}` : row.orderNumber
+  },
+  'sales-order': {
+    model: 'order',
+    column: 'orderNumber',
+    extraCols: ['customerName'],
+    compose: (row) => (row.customerName ? `${row.orderNumber} · ${row.customerName}` : row.orderNumber)
   },
   'job-card': { model: 'manufacturingWorkOrder', column: 'workOrderNumber' },
   operation: { model: 'manufacturingOperation', column: 'name' },
@@ -200,6 +206,12 @@ async function findLink(companyId, target, value, byColumn = false) {
   return client.findFirst({ where, select: selectFor(target) }).catch(() => null);
 }
 
+function dateFilterField(def) {
+  return (def.fields || []).find(
+    (field) => (field.t === 'date' || field.t === 'datetime') && modelHasColumn(def.model, field.n)
+  ) || null;
+}
+
 function descriptorOf(resource) {
   const def = registry[resource];
   if (!def || def.available === false) return null;
@@ -218,7 +230,7 @@ function descriptorOf(resource) {
     readOnly: Boolean(def.singleton),
     kanban: false,
     filters: {
-      dateField: def.fields?.find((f) => f.t === 'date' || f.t === 'datetime')?.n || null,
+      dateField: dateFilterField(def)?.n || null,
       status: Boolean(def.statuses?.length),
       department: false
     },
@@ -287,6 +299,8 @@ function coerce(field, raw) {
   if (t === 'select') {
     if (empty) return field.d !== undefined ? String(field.d) : undefined;
     const value = String(raw);
+    // Job Card operations are dynamic (routing / BOM) — registry o is only a seed default.
+    if (field.n === 'operationName') return value;
     if ((field.o || []).length && !(field.o || []).includes(value)) {
       throw new HttpError(400, `${field.l} must be one of: ${(field.o || []).join(', ')}`);
     }
@@ -354,7 +368,21 @@ async function validateAndBuild(def, body, companyId, currentId) {
   if (data.itemId && modelHasColumn(def.model, 'itemName')) {
     data.itemName = await resolveProductName(companyId, data.itemId);
   }
-  // Job Card: copy item / BOM / qty from the linked Work Order (ro fields are not posted)
+  // Quality Inspection: seed item from Work Order when not posted.
+  if (def.model === 'manufacturingQualityInspection' && (data.productionOrderId || body?.productionOrderId)) {
+    const woId = String(data.productionOrderId || body.productionOrderId);
+    const wo = await prisma.manufacturingProductionOrder.findFirst({
+      where: { id: woId, companyId },
+      select: { productId: true, productName: true }
+    });
+    if (wo) {
+      if (!data.productId) data.productId = wo.productId;
+      if (!data.productName) data.productName = wo.productName;
+    }
+  }
+
+  // Job Card: copy item / BOM / qty / warehouses from the linked Work Order
+  // (many of these are read-only on the form so they are not posted by the client).
   if (def.model === 'manufacturingWorkOrder' && (data.productionOrderId || body?.productionOrderId)) {
     const woId = String(data.productionOrderId || body.productionOrderId);
     const wo = await prisma.manufacturingProductionOrder.findFirst({
@@ -363,7 +391,10 @@ async function validateAndBuild(def, body, companyId, currentId) {
         productId: true,
         productName: true,
         bomId: true,
-        plannedQuantity: true
+        plannedQuantity: true,
+        sourceWarehouseId: true,
+        wipWarehouseId: true,
+        finishedGoodsWarehouseId: true
       }
     });
     if (wo) {
@@ -375,12 +406,50 @@ async function validateAndBuild(def, body, companyId, currentId) {
       if (data.plannedQuantity === undefined || data.plannedQuantity === null || Number(data.plannedQuantity) === 0) {
         data.plannedQuantity = wo.plannedQuantity;
       }
+      if (!data.sourceWarehouse && wo.sourceWarehouseId) data.sourceWarehouse = wo.sourceWarehouseId;
+      if (!data.wipWarehouse && (wo.wipWarehouseId || wo.sourceWarehouseId)) {
+        data.wipWarehouse = wo.wipWarehouseId || wo.sourceWarehouseId;
+      }
+      if (!data.targetWarehouse && wo.finishedGoodsWarehouseId) {
+        data.targetWarehouse = wo.finishedGoodsWarehouseId;
+      }
+      if (!data.operationName) data.operationName = 'Manufacture';
       if (!data.stockUom && wo.productId) {
         const product = await prisma.product.findFirst({
           where: { id: wo.productId, companyId },
           select: { stockUnitName: true }
         });
         if (product?.stockUnitName) data.stockUom = product.stockUnitName;
+      }
+      // Seed raw materials from BOM when the client did not post items
+      const itemsEmpty = !Array.isArray(data.items) || data.items.length === 0;
+      if (itemsEmpty && wo.bomId) {
+        const bom = await prisma.manufacturingBOM.findFirst({
+          where: { id: wo.bomId, companyId },
+          include: { components: true }
+        });
+        if (bom?.components?.length) {
+          const qty = Number(data.plannedQuantity || wo.plannedQuantity || 1);
+          data.items = bom.components.map((c) => {
+            const base = Number(c.quantity || 0) * qty;
+            const scrap = 1 + Number(c.scrapPercentage || 0) / 100;
+            return {
+              itemCode: c.componentId,
+              itemName: c.componentName,
+              sourceWarehouse: wo.sourceWarehouseId || null,
+              requiredQty: base * scrap,
+              transferredQty: 0,
+              consumedQty: 0
+            };
+          });
+          if (!data.qualityInspectionTemplate) {
+            if (bom.qualityInspectionTemplate) {
+              data.qualityInspectionTemplate = bom.qualityInspectionTemplate;
+            } else if (bom.inspectionRequired) {
+              data.qualityInspectionTemplate = 'Required';
+            }
+          }
+        }
       }
     }
   }
@@ -430,6 +499,25 @@ async function validateAndBuild(def, body, companyId, currentId) {
     data.rawMaterialCost = raw;
     data.totalEstimatedCost = raw + Number(data.operatingCost || 0);
   }
+  // Secondary items are JSON on BOM — keep amount = qty × rate and roll up cost
+  if (Array.isArray(data.secondaryItems)) {
+    data.secondaryItems = data.secondaryItems.map((row) => {
+      const qty = Number(row.qty ?? row.quantity ?? row.stockQty ?? 0) || 0;
+      const rate = Number(row.rate ?? 0) || 0;
+      const amount = Number(row.amount) || Math.round(qty * rate * 10000) / 10000;
+      return { ...row, qty, rate, amount };
+    });
+    // secondaryItemsCost exists on BOM only — never write it onto Job Card / other models.
+    if (modelHasColumn(def.model, 'secondaryItemsCost')) {
+      data.secondaryItemsCost = data.secondaryItems.reduce((s, row) => s + Number(row.amount || 0), 0);
+      if (data.rawMaterialCost !== undefined) {
+        data.totalEstimatedCost =
+          Number(data.rawMaterialCost || 0) +
+          Number(data.operatingCost || 0) +
+          Number(data.secondaryItemsCost || 0);
+      }
+    }
+  }
   if (def.children?.operations && childPayload.operations) {
     data.totalEstimatedTime = childPayload.operations.reduce(
       (s, o) => s + Number(o.setupTime || 0) + Number(o.runTime || 0),
@@ -462,9 +550,9 @@ async function validateAndBuild(def, body, companyId, currentId) {
 }
 
 async function enrichJobCardsFromWorkOrders(rows, companyId) {
-  const need = rows.filter((r) => r.productionOrderId && (!r.finishedGood || !r.bomNo || !r.stockUom || !r.postingDate));
-  if (!need.length) return;
-  const woIds = [...new Set(need.map((r) => r.productionOrderId).filter(Boolean))];
+  const linked = rows.filter((r) => r.productionOrderId);
+  if (!linked.length) return;
+  const woIds = [...new Set(linked.map((r) => r.productionOrderId).filter(Boolean))];
   const orders = await prisma.manufacturingProductionOrder.findMany({
     where: { companyId, id: { in: woIds } },
     select: {
@@ -475,7 +563,8 @@ async function enrichJobCardsFromWorkOrders(rows, companyId) {
       sourceWarehouseId: true,
       wipWarehouseId: true,
       finishedGoodsWarehouseId: true,
-      plannedQuantity: true
+      plannedQuantity: true,
+      salesOrderReference: true
     }
   });
   const byId = new Map(orders.map((o) => [o.id, o]));
@@ -506,6 +595,9 @@ async function enrichJobCardsFromWorkOrders(rows, companyId) {
     if (!row.targetWarehouse && wo.finishedGoodsWarehouseId) {
       row.targetWarehouse = wo.finishedGoodsWarehouseId;
     }
+    if (!row.salesOrderReference && wo.salesOrderReference) {
+      row.salesOrderReference = wo.salesOrderReference;
+    }
     const planned = Number(row.plannedQuantity) || 0;
     const completed = Number(row.completedQuantity) || 0;
     if (!row.pendingQty) row.pendingQty = Math.max(0, planned - completed);
@@ -513,10 +605,151 @@ async function enrichJobCardsFromWorkOrders(rows, companyId) {
   }
 }
 
+/** Write QI number onto Job Card.qualityInspection when a QI is linked to that JC. */
+async function linkQualityInspectionToJobCard(tx, { companyId, workOrderId, inspectionNumber, id }) {
+  const jcId = workOrderId ? String(workOrderId) : '';
+  if (!jcId || !companyId) return;
+  const qiRef = String(inspectionNumber || id || '').trim();
+  if (!qiRef) return;
+  await tx.manufacturingWorkOrder.updateMany({
+    where: { id: jcId, companyId },
+    data: { qualityInspection: qiRef }
+  });
+}
+
+/** Fill blank Job Card QI field from related Quality Inspection rows (display + soft backfill). */
+async function syncJobCardQualityInspections(rows, companyId) {
+  const need = rows.filter((r) => r.id && !String(r.qualityInspection || '').trim());
+  if (!need.length) return;
+  const jcIds = need.map((r) => r.id);
+  const qis = await prisma.manufacturingQualityInspection.findMany({
+    where: { companyId, workOrderId: { in: jcIds } },
+    select: {
+      id: true,
+      workOrderId: true,
+      inspectionNumber: true,
+      result: true,
+      updatedAt: true
+    },
+    orderBy: [{ updatedAt: 'desc' }]
+  });
+  const byJc = new Map();
+  for (const qi of qis) {
+    if (!qi.workOrderId || byJc.has(qi.workOrderId)) continue;
+    byJc.set(qi.workOrderId, qi);
+  }
+  const backfill = [];
+  for (const row of rows) {
+    if (String(row.qualityInspection || '').trim()) continue;
+    const qi = byJc.get(row.id);
+    if (!qi) continue;
+    const ref = qi.inspectionNumber || qi.id;
+    row.qualityInspection = ref;
+    backfill.push({ id: row.id, qualityInspection: ref });
+  }
+  // Persist so the field stays filled after refresh / without relying on decorate alone.
+  if (backfill.length) {
+    await Promise.all(
+      backfill.map((row) =>
+        prisma.manufacturingWorkOrder
+          .updateMany({
+            where: {
+              id: row.id,
+              companyId,
+              OR: [{ qualityInspection: null }, { qualityInspection: '' }]
+            },
+            data: { qualityInspection: row.qualityInspection }
+          })
+          .catch(() => null)
+      )
+    );
+  }
+}
+
+async function syncJobCardTransfersFromIssues(rows, companyId) {
+  const woIds = [...new Set(rows.map((r) => r.productionOrderId).filter(Boolean))];
+  if (!woIds.length) return;
+  const issues = await prisma.manufacturingMaterialIssue.findMany({
+    where: { companyId, productionOrderId: { in: woIds } },
+    select: {
+      productionOrderId: true,
+      componentId: true,
+      issuedQuantity: true,
+      unitOfMeasure: true,
+      componentName: true
+    }
+  });
+  const productIds = [...new Set(issues.map((i) => i.componentId).filter(Boolean))];
+  const products = productIds.length
+    ? await prisma.product.findMany({
+        where: { id: { in: productIds } },
+        select: { id: true, stockUnitName: true, name: true }
+      })
+    : [];
+  const productById = new Map(products.map((p) => [p.id, p]));
+
+  const byOrder = new Map();
+  for (const iss of issues) {
+    const key = iss.productionOrderId;
+    if (!byOrder.has(key)) byOrder.set(key, new Map());
+    const map = byOrder.get(key);
+    const prev = map.get(iss.componentId) || { qty: 0, uom: null, name: null };
+    map.set(iss.componentId, {
+      qty: prev.qty + Number(iss.issuedQuantity || 0),
+      uom: iss.unitOfMeasure || prev.uom || productById.get(iss.componentId)?.stockUnitName || 'Nos',
+      name: iss.componentName || prev.name || productById.get(iss.componentId)?.name || null
+    });
+  }
+  for (const row of rows) {
+    const issued = byOrder.get(row.productionOrderId);
+    if (!issued) {
+      row.materialsIssueSummary = Array.isArray(row.items) && row.items.length
+        ? `${row.items.length} material line(s) — none issued yet`
+        : '';
+      continue;
+    }
+    const items = Array.isArray(row.items) ? row.items.map((item) => ({ ...item })) : [];
+    let linesIssued = 0;
+    for (const item of items) {
+      const code = item.itemCode || item.componentId || item.productId;
+      const hit = issued.get(code);
+      const qty = Number(hit?.qty || 0);
+      // WO Issue Materials posts stock-out — treat as transferred + consumed for JC reconciliation.
+      item.transferredQty = qty;
+      item.consumedQty = qty;
+      if (!item.uom) {
+        item.uom = hit?.uom || productById.get(code)?.stockUnitName || item.unitOfMeasure || 'Nos';
+      }
+      if (qty > 0) linesIssued += 1;
+    }
+    for (const [componentId, hit] of issued.entries()) {
+      if (items.some((item) => (item.itemCode || item.componentId) === componentId)) continue;
+      items.push({
+        itemCode: componentId,
+        itemName: hit.name,
+        uom: hit.uom || 'Nos',
+        requiredQty: hit.qty,
+        transferredQty: hit.qty,
+        consumedQty: hit.qty
+      });
+      linesIssued += 1;
+    }
+    row.items = items;
+    // Do not store a cross-UOM numeric total — keep 0 / unused; UI field is hidden.
+    row.transferredQty = 0;
+    row.materialsIssueSummary = `${linesIssued} of ${items.length} line(s) issued (see Transferred / Consumed per UOM)`;
+    if (row.totalTimeInMins != null) {
+      row.totalTimeInMins = Math.round(Number(row.totalTimeInMins) * 100) / 100;
+    }
+  }
+}
+
 async function decorate(def, rows, companyId) {
   const out = rows.map((r) => ({ ...r }));
   if (def.model === 'manufacturingWorkOrder') {
     await enrichJobCardsFromWorkOrders(out, companyId);
+    await syncJobCardTransfersFromIssues(out, companyId);
+    await syncJobCardQualityInspections(out, companyId);
   }
   const linkFields = (def.fields || []).filter((f) => f.t === 'link');
   for (const field of linkFields) {
@@ -562,19 +795,36 @@ async function options(target, req, query = {}) {
     }
     return [{ id: company?.id || companyId, label, disabled: false }];
   }
-  const where = scopeFor(link, companyId);
+  let where = scopeFor(link, companyId);
+  // BOM / component pickers: include company products and legacy rows with null companyId
+  if (target === 'product') {
+    where = { OR: [{ companyId }, { companyId: null }] };
+  }
   if (query.search) {
-    where.OR = [
+    const searchOr = [
       { [link.column]: { contains: String(query.search), mode: 'insensitive' } },
-      ...(link.extraCols || []).map((col) => ({ [col]: { contains: String(query.search), mode: 'insensitive' } }))
+      ...(link.extraCols || []).map((col) => ({
+        [col]: { contains: String(query.search), mode: 'insensitive' }
+      }))
     ];
+    if (where.OR) {
+      where = { AND: [{ OR: where.OR }, { OR: searchOr }] };
+    } else {
+      where.OR = searchOr;
+    }
   }
   if (modelHasColumn(link.model, 'disabled') && query.includeDisabled !== 'true') {
-    where.disabled = false;
+    if (where.AND) where.AND.push({ disabled: false });
+    else where.disabled = false;
   }
   if (target === 'warehouse') {
     if (modelHasColumn(link.model, 'isActive')) where.isActive = true;
     if (modelHasColumn(link.model, 'isDeleted')) where.isDeleted = false;
+  }
+  if (target === 'sales-order') {
+    where.orderType = 'Sales Order';
+    where.isDeleted = false;
+    where.isActive = true;
   }
   // Filter BOM / Routing / etc. by finished product when the form passes productId
   if (query.productId && modelHasColumn(link.model, 'productId')) {
@@ -592,12 +842,15 @@ async function options(target, req, query = {}) {
       distinct: ['productId']
     });
     const ids = bomProducts.map((b) => b.productId).filter(Boolean);
-    where.id = { in: ids.length ? ids : ['__none__'] };
+    const idFilter = { id: { in: ids.length ? ids : ['__none__'] } };
+    if (where.AND) where.AND.push(idFilter);
+    else if (where.OR) where = { AND: [{ OR: where.OR }, idFilter] };
+    else Object.assign(where, idFilter);
   }
   const rows = await client.findMany({
     where,
     select: selectFor(link),
-    take: Math.min(Number(query.limit) || 100, 500),
+    take: Math.min(Number(query.limit) || (query.search ? 250 : 150), 500),
     orderBy: { [link.column]: 'asc' }
   });
   return rows.map((row) => ({
@@ -609,6 +862,8 @@ async function options(target, req, query = {}) {
     routingId: row.routingId || undefined,
     bomId: row.bomId || undefined,
     plannedQuantity: row.plannedQuantity || undefined,
+    quantity: row.quantity != null ? Number(row.quantity) : undefined,
+    isDefault: row.isDefault != null ? Boolean(row.isDefault) : undefined,
     status: row.status || undefined
   }));
 }
@@ -622,11 +877,27 @@ async function list(resource, req, query = {}) {
   const companyId = req.user.companyId;
   const client = modelClient(def);
   const where = { companyId };
-  if (query.status) where.status = String(query.status);
+  if (query.status) {
+    // Quality Inspection uses `result` (not status) as its lifecycle field.
+    if (resource === 'quality-inspection' && modelHasColumn(def.model, 'result')) {
+      where.result = String(query.status);
+    } else if (modelHasColumn(def.model, 'status')) {
+      where.status = String(query.status);
+    }
+  }
   if (query.search && (def.search || []).length) {
     where.OR = def.search.map((field) => ({
       [field]: { contains: String(query.search), mode: 'insensitive' }
     }));
+  }
+  const dateField = dateFilterField(def);
+  if (dateField && (query.from || query.to)) {
+    const range = {};
+    const start = query.from ? toDate(query.from) : null;
+    const end = query.to ? toDate(query.to) : null;
+    if (start) range.gte = start;
+    if (end) range.lt = new Date(end.getTime() + 86400000);
+    if (Object.keys(range).length) where[dateField.n] = range;
   }
   const limit = Math.min(Number(query.limit) || 25, 200);
   const offset = Number(query.offset) || 0;
@@ -825,9 +1096,19 @@ async function create(resource, req, body = {}) {
       { resource, documentType: def.numberDocumentType }
     );
   }
-  if (def.statuses && data.status === undefined) data.status = def.statuses[0];
+  if (def.statuses && data.status === undefined && modelHasColumn(def.model, 'status')) {
+    data.status = def.statuses[0];
+  }
   data.companyId = companyId;
   if (modelHasColumn(def.model, 'createdBy')) data.createdBy = userIdOf(req) || undefined;
+  if (modelHasColumn(def.model, 'inspectorUserId') && !data.inspectorUserId) {
+    data.inspectorUserId = userIdOf(req) || undefined;
+  }
+
+  for (const key of Object.keys(data)) {
+    if (key === 'companyId') continue;
+    if (!modelHasColumn(def.model, key)) delete data[key];
+  }
 
   const createData = { ...data };
   for (const [tableName, rows] of Object.entries(childPayload)) {
@@ -836,7 +1117,21 @@ async function create(resource, req, body = {}) {
 
   let created;
   try {
-    created = await client.create({ data: createData, include: def.include || undefined });
+    created = await prisma.$transaction(async (tx) => {
+      const row = await tx[def.model].create({
+        data: createData,
+        include: def.include || undefined
+      });
+      if (resource === 'quality-inspection' && row.workOrderId) {
+        await linkQualityInspectionToJobCard(tx, {
+          companyId,
+          workOrderId: row.workOrderId,
+          inspectionNumber: row.inspectionNumber,
+          id: row.id
+        });
+      }
+      return row;
+    });
   } catch (error) {
     if (error?.code === 'P2002') throw new HttpError(400, 'A record with this name already exists');
     throw error;
@@ -873,6 +1168,16 @@ async function update(resource, id, req, body = {}) {
   delete data.createdBy;
   if (def.numberField) delete data[def.numberField];
 
+  // Status transitions for Job Cards / Work Orders must go through actions (gates apply there).
+  if (resource === 'job-card' && data.status && data.status !== existing.status) {
+    delete data.status;
+  }
+
+  // Drop keys Prisma rejects (e.g. BOM-only rollups accidentally attached to Job Card).
+  for (const key of Object.keys(data)) {
+    if (!modelHasColumn(def.model, key)) delete data[key];
+  }
+
   await prisma.$transaction(async (tx) => {
     const txClient = tx[def.model];
     await txClient.update({ where: { id: existing.id }, data });
@@ -885,6 +1190,16 @@ async function update(resource, id, req, body = {}) {
           data: rows.map((row) => ({ ...row, id: randomUUID(), [child.foreignKey]: existing.id }))
         });
       }
+    }
+    // Keep Job Card.qualityInspection in sync whenever QI is linked to a JC.
+    if (resource === 'quality-inspection') {
+      const jcId = data.workOrderId || existing.workOrderId;
+      await linkQualityInspectionToJobCard(tx, {
+        companyId,
+        workOrderId: jcId,
+        inspectionNumber: existing.inspectionNumber || data.inspectionNumber,
+        id: existing.id
+      });
     }
   });
 
@@ -992,6 +1307,83 @@ async function runAction(resource, id, key, req, body = {}) {
   if (action.key === 'complete' && modelHasColumn(def.model, 'endTime')) {
     patch.endTime = new Date();
   }
+
+  // Job Card Complete must post production qty + a time log (status-only was leaving 0/20).
+  if (resource === 'job-card' && action.key === 'complete') {
+    let needsQi = Boolean(row.qualityInspectionTemplate);
+    if (!needsQi && row.productionOrderId) {
+      const po = await prisma.manufacturingProductionOrder.findFirst({
+        where: { id: row.productionOrderId, companyId },
+        select: {
+          bom: { select: { inspectionRequired: true, qualityInspectionTemplate: true } }
+        }
+      });
+      needsQi = Boolean(
+        po?.bom?.inspectionRequired || po?.bom?.qualityInspectionTemplate
+      );
+    }
+    if (needsQi) {
+      let passed = false;
+      if (row.qualityInspection) {
+        const linked = await prisma.manufacturingQualityInspection.findFirst({
+          where: { id: String(row.qualityInspection), companyId },
+          select: { result: true }
+        });
+        passed = String(linked?.result || '') === 'Passed';
+      }
+      if (!passed) {
+        const qi = await prisma.manufacturingQualityInspection.findFirst({
+          where: {
+            companyId,
+            result: 'Passed',
+            OR: [
+              { workOrderId: row.id },
+              ...(row.productionOrderId ? [{ productionOrderId: row.productionOrderId }] : [])
+            ]
+          },
+          select: { id: true }
+        });
+        passed = Boolean(qi);
+      }
+      if (!passed) {
+        throw new HttpError(
+          400,
+          'Quality Inspection must Pass before completing this Job Card. Create and pass an inspection first.'
+        );
+      }
+    }
+
+    const planned = Number(row.plannedQuantity || 0);
+    const completed = Number(
+      body?.completedQuantity ?? body?.goodQuantity ?? body?.manufacturedQty ?? planned
+    );
+    const qty = Number.isFinite(completed) && completed > 0 ? completed : planned;
+    patch.completedQuantity = qty;
+    patch.manufacturedQty = qty;
+    patch.pendingQty = Math.max(0, planned - qty);
+    const start = row.startTime ? new Date(row.startTime) : new Date();
+    const end = new Date();
+    if (!row.startTime) patch.startTime = start;
+    patch.endTime = end;
+    const mins = Math.max(0, (end.getTime() - start.getTime()) / 60000);
+    const prevLogs = Array.isArray(row.timeLogs) ? row.timeLogs : [];
+    const minsRounded = Math.round(mins * 100) / 100;
+    patch.timeLogs = [
+      ...prevLogs,
+      {
+        fromTime: start.toISOString(),
+        toTime: end.toISOString(),
+        timeInMins: minsRounded,
+        completedQty: qty
+      }
+    ];
+    patch.totalTimeInMins = Math.round((Number(row.totalTimeInMins || 0) + mins) * 100) / 100;
+  }
+  if (resource === 'job-card' && action.key === 'start') {
+    const planned = Number(row.plannedQuantity || 0);
+    if (!(Number(row.pendingQty) > 0) && planned > 0) patch.pendingQty = planned;
+  }
+
   const updated = await client.update({ where: { id: row.id }, data: patch, include: def.include || undefined });
   const [decorated] = await decorate(def, [updated], companyId);
   return decorated;

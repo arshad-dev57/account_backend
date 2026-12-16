@@ -527,7 +527,8 @@ async function postInventoryForWinding(tx, companyId, userId, payload, entryNumb
       locationId: payload.sourceWh.id,
       qty: netYarnConsumed,
       productName: payload.yarn.name,
-      allowNegative: false
+      allowNegative: false,
+      skipMovement: true // richer PRODUCTION_CONSUMPTION movement created below
     });
     await adjustBatchStock(tx, {
       companyId,
@@ -548,7 +549,8 @@ async function postInventoryForWinding(tx, companyId, userId, payload, entryNumb
     productId: payload.cone.id,
     locationId: payload.outputWh.id,
     qty: acceptedOutput,
-    productName: payload.cone.name
+    productName: payload.cone.name,
+    skipMovement: true // richer PRODUCTION_RECEIPT movement created below
   });
 
   const yarnMove =

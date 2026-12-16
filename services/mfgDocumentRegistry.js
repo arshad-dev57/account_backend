@@ -38,7 +38,15 @@ const WORK_ORDER_FLOW = [
   {
     key: 'cancel',
     label: 'Cancel',
-    from: ['Draft', 'Planned', 'Released', 'In Progress', 'Paused'],
+    from: [
+      'Draft',
+      'Planned',
+      'Released',
+      'In Progress',
+      'Paused',
+      'Partially Completed',
+      'Completed'
+    ],
     to: 'Cancelled',
     action: 'edit'
   }
@@ -102,21 +110,27 @@ const registry = {
         relation: 'components',
         model: 'manufacturingBOMComponent',
         foreignKey: 'bomId',
-        mapRow: (row) => ({
-          componentId: row.componentId,
-          componentName: row.componentName || '',
-          quantity: Number(row.quantity) || 0,
-          unitOfMeasure: row.unitOfMeasure || 'Nos',
-          rate: Number(row.rate) || 0,
-          estimatedCost: Number(row.estimatedCost || row.amount) || 0,
-          bomNo: row.bomNo || null,
-          sourceWarehouse: row.sourceWarehouse || null,
-          doNotExplode: Boolean(row.doNotExplode),
-          percentage: Number(row.percentage) || 0,
-          scrapPercentage: Number(row.scrapPercentage) || 0,
-          sequence: Number(row.sequence) || 0,
-          notes: row.notes || null
-        })
+        mapRow: (row) => {
+          const quantity = Number(row.quantity) || 0;
+          const rate = Number(row.rate) || 0;
+          const estimatedCost =
+            Number(row.estimatedCost || row.amount) || Math.round(quantity * rate * 10000) / 10000;
+          return {
+            componentId: row.componentId,
+            componentName: row.componentName || '',
+            quantity,
+            unitOfMeasure: row.unitOfMeasure || 'Nos',
+            rate,
+            estimatedCost,
+            bomNo: row.bomNo || null,
+            sourceWarehouse: row.sourceWarehouse || null,
+            doNotExplode: Boolean(row.doNotExplode),
+            percentage: Number(row.percentage) || 0,
+            scrapPercentage: Number(row.scrapPercentage) || 0,
+            sequence: Number(row.sequence) || 0,
+            notes: row.notes || null
+          };
+        }
       }
     },
     // Exact live ERPNext BOM form (desk/manufacturing/bom) field order + labels
@@ -140,6 +154,7 @@ const registry = {
         t: 'data',
         d: 'Nos',
         ro: true,
+        fetchFrom: 'productId.stockUnitName',
         when: [{ field: 'productId', truthy: true }]
       },
       {
@@ -183,7 +198,7 @@ const registry = {
         n: 'transferMaterialAgainst',
         l: 'Transfer Material Against',
         t: 'select',
-        o: ['', 'Work Order', 'Job Card'],
+        o: ['Work Order', 'Job Card'],
         d: 'Work Order',
         when: [
           { field: 'withOperations', equals: true },
@@ -225,8 +240,8 @@ const registry = {
           { n: 'finishedGood', l: 'Output Item', t: 'link', o: 'product' },
           { n: 'finishedGoodQty', l: 'Output Qty', t: 'float', d: 0 },
           { n: 'bomNo', l: 'Output Item BOM', t: 'link', o: 'bom' },
-          { n: 'workstationType', l: 'Workstation Type', t: 'data' },
-          { n: 'workstation', l: 'Workstation', t: 'data' },
+          { n: 'workstationType', l: 'Workstation Type', t: 'link', o: 'workstation-type' },
+          { n: 'workstation', l: 'Workstation', t: 'link', o: 'workstation' },
           { n: 'timeInMins', l: 'Operation Time', t: 'float', r: true, d: 0 }
         ]
       },
@@ -239,8 +254,22 @@ const registry = {
         rows: [
           { n: 'componentId', l: 'Item Code', t: 'link', o: 'product', r: true },
           { n: 'quantity', l: 'Qty', t: 'float', r: true, d: 0 },
-          { n: 'unitOfMeasure', l: 'UOM', t: 'data', d: 'Nos', r: true },
-          { n: 'rate', l: 'Rate', t: 'currency', d: 0, r: true },
+          {
+            n: 'unitOfMeasure',
+            l: 'UOM',
+            t: 'data',
+            d: 'Nos',
+            r: true,
+            fetchFrom: 'componentId.stockUnitName'
+          },
+          {
+            n: 'rate',
+            l: 'Rate',
+            t: 'currency',
+            d: 0,
+            r: true,
+            fetchFrom: 'componentId.costPrice'
+          },
           { n: 'estimatedCost', l: 'Amount', t: 'currency', d: 0, ro: true }
         ]
       },
@@ -252,7 +281,13 @@ const registry = {
         rows: [
           { n: 'itemCode', l: 'Item Code', t: 'link', o: 'product', r: true },
           { n: 'qty', l: 'Qty', t: 'float', d: 0 },
-          { n: 'rate', l: 'Rate', t: 'currency', d: 0 },
+          {
+            n: 'rate',
+            l: 'Rate',
+            t: 'currency',
+            d: 0,
+            fetchFrom: 'itemCode.costPrice'
+          },
           { n: 'amount', l: 'Amount', t: 'currency', d: 0, ro: true }
         ]
       },
@@ -289,6 +324,7 @@ const registry = {
         n: 'qualityInspectionTemplate',
         l: 'Quality Inspection Template',
         t: 'data',
+        hint: 'Enter the inspection template name. Shown when Quality Inspection Required is checked.',
         when: [{ field: 'inspectionRequired', equals: true }]
       },
       {
@@ -296,16 +332,23 @@ const registry = {
         s: 'Default Warehouse',
         n: 'defaultSourceWarehouse',
         l: 'Default Source Warehouse',
-        t: 'data'
+        t: 'link',
+        o: 'warehouse'
       },
-      { tab: 'BOM Configuration', n: 'defaultTargetWarehouse', l: 'Default Target Warehouse', t: 'data' },
+      {
+        tab: 'BOM Configuration',
+        n: 'defaultTargetWarehouse',
+        l: 'Default Target Warehouse',
+        t: 'link',
+        o: 'warehouse'
+      },
       {
         tab: 'BOM Configuration',
         s: 'Consume Components',
         n: 'backflushBasedOn',
         l: 'Based On',
         t: 'select',
-        o: ['', 'BOM', 'Material Transferred for Manufacture'],
+        o: ['BOM', 'Material Transferred for Manufacture'],
         d: 'BOM'
       },
 
@@ -565,7 +608,7 @@ const registry = {
     ],
     actions: WORK_ORDER_FLOW,
     buttons: WORK_ORDER_BUTTONS,
-    columns: ['orderNumber', 'productName', 'plannedQuantity', 'producedQuantity', 'status', 'startDate'],
+    columns: ['orderNumber', 'productName', 'salesOrderReference', 'plannedQuantity', 'producedQuantity', 'status', 'startDate'],
     search: ['orderNumber', 'productName'],
     fields: [
       {
@@ -686,6 +729,14 @@ const registry = {
         when: [{ field: 'actualEndDate', truthy: true }]
       },
       { n: 'priority', l: 'Priority', t: 'select', o: ['Low', 'Normal', 'High', 'Urgent'], d: 'Normal' },
+      {
+        s: 'Reference',
+        n: 'salesOrderReference',
+        l: 'Sales Order',
+        t: 'link',
+        o: 'sales-order',
+        hint: 'Copied onto the Job Card when manufacturing starts'
+      },
       { n: 'notes', l: 'Project / Notes', t: 'longText' },
       { n: 'description', l: 'Description', t: 'longText' }
     ]
@@ -712,7 +763,7 @@ const registry = {
       'Completed'
     ],
     actions: JOB_CARD_FLOW,
-    columns: ['workOrderNumber', 'productionOrderId', 'operationName', 'workCenterId', 'plannedQuantity', 'status'],
+    columns: ['workOrderNumber', 'productionOrderId', 'salesOrderReference', 'operationName', 'postingDate', 'workCenterId', 'plannedQuantity', 'status'],
     search: ['workOrderNumber', 'operationName', 'productionItem', 'itemName'],
     // Exact live ERPNext Job Card form (desk/manufacturing/job-card)
     // Company is session-scoped (set on create) — not shown on the form.
@@ -726,8 +777,26 @@ const registry = {
         when: [{ field: 'workOrderNumber', truthy: true }]
       },
       { n: 'productionOrderId', l: 'Work Order', t: 'link', o: 'work-order', r: true },
-      // Routing ops store free-text names (not Operation master ids)
-      { n: 'operationName', l: 'Operation', t: 'data', r: true },
+      {
+        n: 'salesOrderReference',
+        l: 'Sales Order',
+        t: 'link',
+        o: 'sales-order',
+        ro: true,
+        fetchFrom: 'productionOrderId.salesOrderReference',
+        hint: 'From the Work Order',
+        when: [{ field: 'productionOrderId', truthy: true }]
+      },
+      // Options filled from Work Order routing (or "Manufacture" when no routing)
+      {
+        n: 'operationName',
+        l: 'Operation',
+        // data on server (routing ops are dynamic); UI still renders as select via form patch
+        t: 'data',
+        r: true,
+        d: 'Manufacture',
+        hint: 'Loaded from the Work Order routing. Defaults to Manufacture when no routing exists.'
+      },
       {
         n: 'plannedQuantity',
         l: 'Qty to Manufacture',
@@ -735,7 +804,13 @@ const registry = {
         d: 0,
         fetchFrom: 'productionOrderId.plannedQuantity'
       },
-      { n: 'workCenterId', l: 'Workstation', t: 'link', o: 'workstation', r: true },
+      {
+        n: 'workCenterId',
+        l: 'Workstation',
+        t: 'link',
+        o: 'workstation',
+        hint: 'Filled from the selected routing operation when available'
+      },
       {
         n: 'stockUom',
         l: 'Stock UOM',
@@ -813,7 +888,14 @@ const registry = {
         t: 'link',
         o: 'workstation-type'
       },
-      { n: 'sourceWarehouse', l: 'Source Warehouse', t: 'link', o: 'warehouse' },
+      {
+        n: 'sourceWarehouse',
+        l: 'Source Warehouse',
+        t: 'link',
+        o: 'warehouse',
+        fetchFrom: 'productionOrderId.sourceWarehouseId',
+        when: [{ field: 'productionOrderId', truthy: true }]
+      },
       {
         n: 'skipMaterialTransfer',
         l: 'Skip Material Transfer to WIP',
@@ -831,13 +913,21 @@ const registry = {
           { field: 'skipMaterialTransfer', equals: true }
         ]
       },
-      { n: 'wipWarehouse', l: 'WIP Warehouse', t: 'link', o: 'warehouse' },
       {
-        n: 'targetWarehouse',
-        l: 'Target Warehouse',
+        n: 'wipWarehouse',
+        l: 'WIP Warehouse',
         t: 'link',
         o: 'warehouse',
-        when: [{ field: 'trackSemiFinishedGoods', equals: true }]
+        fetchFrom: 'productionOrderId.wipWarehouseId',
+        when: [{ field: 'productionOrderId', truthy: true }]
+      },
+      {
+        n: 'targetWarehouse',
+        l: 'Target Warehouse (FG)',
+        t: 'link',
+        o: 'warehouse',
+        fetchFrom: 'productionOrderId.finishedGoodsWarehouseId',
+        when: [{ field: 'productionOrderId', truthy: true }]
       },
 
       {
@@ -875,24 +965,36 @@ const registry = {
         ro: true,
         when: [{ field: 'workOrderNumber', truthy: true }]
       },
+      // Hidden: mixed Nos+KG sum is meaningless — line-level qty is the source of truth.
       {
         n: 'transferredQty',
         l: 'Transferred Raw Materials',
         t: 'float',
         d: 0,
         ro: true,
+        hidden: true
+      },
+      {
+        n: 'materialsIssueSummary',
+        l: 'Materials issued',
+        t: 'data',
+        ro: true,
+        hint: 'Per-line Transferred / Consumed qty is on the Raw Materials table (do not sum across different UOMs).',
         when: [{ field: 'items', truthy: true }]
       },
 
-      // ── Raw Materials ───────────────────────────────────────────────
+      // ── Raw Materials (auto from BOM / reservations — do not invent lines) ──
       {
         tab: 'Raw Materials',
         n: 'items',
         l: 'Items',
         t: 'table',
+        hint: 'From Work Order BOM / issues. Transferred & Consumed follow Issue Materials (WO). Qty is per line UOM — do not add Nos + KG.',
         rows: [
           { n: 'itemCode', l: 'Item Code', t: 'link', o: 'product', r: true },
-          { n: 'sourceWarehouse', l: 'Source Warehouse', t: 'data' },
+          { n: 'itemName', l: 'Item Name', t: 'data', ro: true },
+          { n: 'uom', l: 'UOM', t: 'data', ro: true, d: 'Nos' },
+          { n: 'sourceWarehouse', l: 'Source Warehouse', t: 'link', o: 'warehouse' },
           { n: 'requiredQty', l: 'Required Qty', t: 'float', d: 0 },
           { n: 'transferredQty', l: 'Transferred Qty', t: 'float', d: 0, ro: true },
           { n: 'consumedQty', l: 'Consumed Qty', t: 'float', d: 0, ro: true }
@@ -903,14 +1005,22 @@ const registry = {
         s: 'Quality Inspection',
         n: 'qualityInspectionTemplate',
         l: 'Quality Inspection Template',
-        t: 'data'
+        t: 'data',
+        ro: true,
+        hint: 'Copied from the BOM when Quality Inspection Required is set. Leave blank if the BOM does not require inspection.',
+        when: [{ field: 'productionOrderId', truthy: true }]
       },
       {
         tab: 'Raw Materials',
         n: 'qualityInspection',
         l: 'Quality Inspection',
         t: 'data',
-        when: [{ field: 'workOrderNumber', truthy: true }]
+        ro: true,
+        hint: 'Create / link a Quality Inspection after this Job Card is saved (when a template is set).',
+        when: [
+          { field: 'workOrderNumber', truthy: true },
+          { field: 'qualityInspectionTemplate', truthy: true }
+        ]
       },
 
       // ── Time logs ───────────────────────────────────────────────────
@@ -1631,6 +1741,62 @@ const registry = {
         ]
       },
       { n: 'remarks', l: 'Remarks', t: 'longText' }
+    ]
+  },
+
+  'quality-inspection': {
+    model: 'manufacturingQualityInspection',
+    doctype: 'Quality Inspection',
+    workspace: 'manufacturing',
+    titleField: 'inspectionNumber',
+    numberField: 'inspectionNumber',
+    numberPrefix: 'QI',
+    numberDocumentType: 'mfg-quality-inspection',
+    columns: ['inspectionNumber', 'productionOrderId', 'productName', 'inspectionType', 'result', 'inspectionDate'],
+    search: ['inspectionNumber', 'productName', 'operationName'],
+    fields: [
+      { n: 'inspectionNumber', l: 'ID', t: 'data', ro: true },
+      {
+        n: 'productionOrderId',
+        l: 'Work Order',
+        t: 'link',
+        o: 'work-order',
+        r: true
+      },
+      { n: 'workOrderId', l: 'Job Card', t: 'link', o: 'job-card' },
+      { n: 'productId', l: 'Item', t: 'link', o: 'product', r: true },
+      {
+        n: 'productName',
+        l: 'Item Name',
+        t: 'data',
+        ro: true,
+        fetchFrom: 'productId.name'
+      },
+      { n: 'operationName', l: 'Operation', t: 'data' },
+      {
+        n: 'inspectionDate',
+        l: 'Inspection Date',
+        t: 'date',
+        d: 'today',
+        r: true
+      },
+      {
+        n: 'inspectionType',
+        l: 'Inspection Type',
+        t: 'select',
+        o: ['Incoming', 'InProcess', 'Final'],
+        d: 'Final',
+        r: true
+      },
+      {
+        n: 'result',
+        l: 'Result',
+        t: 'select',
+        o: ['Pending', 'Passed', 'Failed', 'Rework', 'Scrap'],
+        d: 'Pending',
+        r: true
+      },
+      { n: 'notes', l: 'Notes', t: 'longText' }
     ]
   },
 

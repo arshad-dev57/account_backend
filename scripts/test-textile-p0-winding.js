@@ -58,7 +58,8 @@ async function main() {
         locationId: m.warehouseId,
         qty: net,
         productName: m.yarnProductName,
-        allowNegative: false
+        allowNegative: false,
+        skipMovement: true
       });
       await adjustBatchStock(tx, {
         companyId,
@@ -74,7 +75,8 @@ async function main() {
         productId: m.coneProductId,
         locationId: m.warehouseId,
         qty: output,
-        productName: m.coneProductName
+        productName: m.coneProductName,
+        skipMovement: true
       });
       const yarnMove = await tx.stockMovement.create({
         data: {

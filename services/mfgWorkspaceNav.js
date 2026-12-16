@@ -22,6 +22,7 @@ const workspaces = [
       { kind: 'document', label: 'BOM', resource: 'bom' },
       { kind: 'document', label: 'Work Order', resource: 'work-order' },
       { kind: 'document', label: 'Job Card', resource: 'job-card' },
+      { kind: 'document', label: 'Quality Inspection', resource: 'quality-inspection' },
       { kind: 'page', label: 'Shop Floor', href: '/manufacturing/manufacturing/shop-floor' },
       {
         section: 'Tools',
@@ -32,11 +33,12 @@ const workspaces = [
         items: [
           { kind: 'report', label: 'Work Order Summary', report: 'work-order-summary' },
           { kind: 'report', label: 'Job Card Summary', report: 'job-card-summary' },
-          { kind: 'report', label: 'BOM Search', report: 'bom-search' },
+          { kind: 'report', label: 'Job Costing', report: 'job-costing' },
           { kind: 'report', label: 'BOM Operations Time', report: 'bom-operations-time' },
           { kind: 'report', label: 'Production Analytics', report: 'production-analytics' },
           { kind: 'report', label: 'Work Order Consumed Materials', report: 'work-order-consumed-materials' },
-          { kind: 'report', label: 'Downtime Analysis', report: 'downtime-analysis' }
+          { kind: 'report', label: 'Downtime Analysis', report: 'downtime-analysis' },
+          { kind: 'report', label: 'Sales Order Production Status', report: 'sales-order-production-status' }
         ]
       },
       {

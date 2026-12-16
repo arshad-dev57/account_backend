@@ -27,9 +27,10 @@ const { ensureFxAccounts } = require('../utils/fxAccountHelper');
 const OTP_TTL_MS = 60 * 1000;
 
 // Lazy require — avoid circular load with pdfReportSettingsController
-function getPdfReportSettingsForUserId(userId) {
+function getPdfReportSettingsForUserId(userId, options) {
   return require('./pdfReportSettingsController').getPdfReportSettingsForUserId(
-    userId
+    userId,
+    options
   );
 }
 
@@ -160,7 +161,10 @@ async function buildAuthenticatedLoginPayload(userId, req = null) {
 
   let pdfReportSettings = null;
   try {
-    pdfReportSettings = await getPdfReportSettingsForUserId(updatedUser._id);
+    // forLogin: omit multi-MB base64 logo/signature from auth payload
+    pdfReportSettings = await getPdfReportSettingsForUserId(updatedUser._id, {
+      forLogin: true,
+    });
   } catch (pdfErr) {
     console.error('⚠️ [loginPayload] PDF settings load failed:', pdfErr.message);
     pdfReportSettings = null;

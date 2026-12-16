@@ -79,21 +79,41 @@ function serializePurchase(row) {
   };
 }
 
+const LOGIN_ASSET_MAX_CHARS = 8_000;
+
+/** Strip huge base64 logos/signatures so login JSON stays small (avoids browser "Failed to fetch"). */
+function slimPdfSettingsForLogin(settings) {
+  if (!settings || typeof settings !== 'object') return settings;
+  const slim = { ...settings };
+  const logo = String(slim.logo || '');
+  const signature = String(slim.signature || '');
+  slim.hasLogo = Boolean(logo);
+  slim.hasSignature = Boolean(signature);
+  if (logo.length > LOGIN_ASSET_MAX_CHARS) slim.logo = '';
+  if (signature.length > LOGIN_ASSET_MAX_CHARS) slim.signature = '';
+  return slim;
+}
+
 /** Used by login / other controllers to embed PDF settings in auth payloads. */
-async function getPdfReportSettingsForUserId(userId) {
+async function getPdfReportSettingsForUserId(userId, { forLogin = false } = {}) {
   const user = await prisma.user.findUnique({
     where: { id: String(userId) },
     select: { id: true, companyId: true }
   });
-  if (!user) return serialize(null);
+  if (!user) {
+    const empty = serialize(null);
+    return forLogin ? slimPdfSettingsForLogin(empty) : empty;
+  }
 
   const row = await pdfSettingsDelegate().findUnique({
     where: { scopeKey: scopeKeyFor(user) }
   });
-  return serialize(row);
+  const settings = serialize(row);
+  return forLogin ? slimPdfSettingsForLogin(settings) : settings;
 }
 
 exports.getPdfReportSettingsForUserId = getPdfReportSettingsForUserId;
+exports.slimPdfSettingsForLogin = slimPdfSettingsForLogin;
 exports.serializePdfReportSettings = serialize;
 
 function serialize(row) {

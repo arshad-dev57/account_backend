@@ -243,7 +243,18 @@ class POSSaleModel {
         const product = await tx.product.findFirst({
           where: { id: item.productId, companyId, isActive: true }
         });
-        if (!product) throw new Error(`Product not found or inactive: ${item.productName || item.productId}`);
+        if (!product) {
+          // Mobile menu items stay on the device. Keep the sale (name, qty, price)
+          // so other POS devices can fetch it, without touching cloud inventory.
+          if (skipStockChecks || isOffline) {
+            item.isCustom = true;
+            item.productId = null;
+            item.productUnitId = null;
+            item.baseQuantity = item.baseQuantity || item.quantity;
+            continue;
+          }
+          throw new Error(`Product not found or inactive: ${item.productName || item.productId}`);
+        }
 
         const itemType = normalizeItemType(product.itemType);
 
@@ -974,12 +985,17 @@ class POSSaleModel {
           if (existingTerminal) {
             terminalId = existingTerminal.id;
           } else {
-            results.push({
-              id: tx.id,
-              status: 'failed',
-              reason: 'No POS terminal configured. Create a terminal in Management before syncing sales.',
+            const createdTerminal = await prisma.pOSTerminal.create({
+              data: {
+                name: 'Mobile POS',
+                code: `MOB-${Date.now().toString().slice(-6)}`,
+                companyId,
+                createdBy,
+                status: 'Active',
+                isActive: true,
+              },
             });
-            continue;
+            terminalId = createdTerminal.id;
           }
         }
 

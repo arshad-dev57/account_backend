@@ -714,7 +714,19 @@ const getPurchaseInvoiceById = async (req, res) => {
         },
         inventoryAccount: true,
         apAccount: true,
-        sources: true,
+        sources: {
+          include: {
+            purchaseOrder: { select: { id: true, orderNumber: true } },
+            goodsReceiving: {
+              select: {
+                id: true,
+                grnNumber: true,
+                purchaseOrderNumber: true,
+                purchaseOrderNumbers: true,
+              },
+            },
+          },
+        },
         currency: true,
         baseCurrency: true,
         location: { select: { id: true, name: true, code: true, address: true } },

@@ -70,6 +70,7 @@ router.get('/reports/efficiency', mfg.report('efficiency'));
 router.get('/reports/cost', mfg.report('cost'));
 
 router.get('/product-defaults', mfg.productDefaults);
+router.get('/job-card-defaults', mfg.jobCardDefaults);
 router.get('/boms/:id/explode', mfg.explodeBom);
 
 router.get('/production-orders/:id/materials', mfg.orderMaterials);

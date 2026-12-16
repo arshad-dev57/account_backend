@@ -5,6 +5,7 @@
  */
 
 const prisma = require('../prisma/client');
+const workflow = require('../utils/manufacturingWorkflow');
 
 function badRequest(message) {
   const error = new Error(message);
@@ -35,7 +36,31 @@ function dateFilters() {
   ];
 }
 
-function pack(report, doctype, columns, filterDefs, query, rows) {
+async function labelSalesOrders(companyId, refs) {
+  const ids = [...new Set((refs || []).map((id) => String(id || '')).filter(Boolean))];
+  if (!ids.length) return new Map();
+  const orders = await prisma.order.findMany({
+    where: { companyId, id: { in: ids } },
+    select: { id: true, orderNumber: true, customerName: true }
+  });
+  return new Map(
+    orders.map((order) => [
+      order.id,
+      order.customerName ? `${order.orderNumber} · ${order.customerName}` : order.orderNumber
+    ])
+  );
+}
+
+function money(value) {
+  return Math.round(Number(value || 0) * 100) / 100;
+}
+
+function salesOrderLabel(ref, labels) {
+  if (!ref) return '';
+  return labels.get(String(ref)) || String(ref);
+}
+
+function pack(report, doctype, columns, filterDefs, query, rows, dateBasis) {
   const { from, to } = range(query);
   return {
     report,
@@ -45,7 +70,8 @@ function pack(report, doctype, columns, filterDefs, query, rows) {
     filters: {
       available: ['date'],
       values: query,
-      date: true,
+      date: Boolean(dateBasis),
+      dateBasis: dateBasis || '',
       from: from.toISOString().slice(0, 10),
       to: to.toISOString().slice(0, 10),
       employeeId: null,
@@ -56,6 +82,44 @@ function pack(report, doctype, columns, filterDefs, query, rows) {
   };
 }
 
+function contains(query, key) {
+  const value = String(query?.[key] || '').trim();
+  return value ? { contains: value, mode: 'insensitive' } : null;
+}
+
+function reportedGoodQty(order) {
+  const cards = (order.workOrders || []).filter((card) => card.status !== 'Cancelled');
+  const withOutput = cards
+    .filter((card) => Number(card.completedQuantity || 0) > 0)
+    .sort((a, b) => Number(a.sequence || 0) - Number(b.sequence || 0));
+  const last = withOutput[withOutput.length - 1];
+  return Math.max(Number(order.producedQuantity || 0), last ? Number(last.completedQuantity || 0) : 0);
+}
+
+const WO_STATUS_OPTIONS = [
+  '',
+  'Draft',
+  'Planned',
+  'Released',
+  'In Progress',
+  'Paused',
+  'Completed',
+  'Closed',
+  'Cancelled'
+].map((value) => ({ value, label: value || 'All' }));
+
+function workOrderSummaryFilters() {
+  return [
+    { key: 'from', label: 'Planned start from', type: 'date' },
+    { key: 'to', label: 'Planned start to', type: 'date' },
+    { key: 'status', label: 'Status', type: 'select', options: WO_STATUS_OPTIONS },
+    { key: 'workOrder', label: 'Work Order', type: 'data' },
+    { key: 'item', label: 'Item', type: 'data' },
+    { key: 'salesOrder', label: 'Sales Order', type: 'data' },
+    { key: 'customer', label: 'Customer', type: 'data' }
+  ];
+}
+
 const OPEN_STATUSES = ['Draft', 'Not Started', 'Planned', 'Released'];
 const WIP_STATUSES = ['In Process', 'In Progress', 'Paused', 'Stopped'];
 const DONE_STATUSES = ['Completed', 'Closed'];
@@ -63,9 +127,11 @@ const DONE_STATUSES = ['Completed', 'Closed'];
 const reports = {
   'work-order-summary': {
     doctype: 'Work Order Summary',
-    filterDefs: dateFilters(),
+    dateBasis: 'Planned start date',
+    filterDefs: workOrderSummaryFilters(),
     columns: [
       { key: 'orderNumber', label: 'Work Order' },
+      { key: 'salesOrder', label: 'Sales Order' },
       { key: 'productName', label: 'Item' },
       { key: 'plannedQuantity', label: 'Qty To Manufacture', type: 'number' },
       { key: 'producedQuantity', label: 'Manufactured Qty', type: 'number' },
@@ -75,20 +141,43 @@ const reports = {
     ],
     async build(companyId, query) {
       const { from, to } = range(query);
+      const where = {
+        companyId,
+        startDate: { gte: from, lte: to }
+      };
+      const status = String(query.status || '');
+      if (WO_STATUS_OPTIONS.some((option) => option.value && option.value === status)) {
+        where.status = status;
+      }
+      const workOrder = contains(query, 'workOrder');
+      const item = contains(query, 'item');
+      if (workOrder) where.orderNumber = workOrder;
+      if (item) where.productName = item;
       const rows = await prisma.manufacturingProductionOrder.findMany({
-        where: { companyId, createdAt: { gte: from, lte: to } },
-        orderBy: { createdAt: 'desc' },
+        where,
+        include: {
+          workOrders: { select: { completedQuantity: true, status: true, sequence: true } }
+        },
+        orderBy: { startDate: 'asc' },
         take: 500
       });
+      const labels = await labelSalesOrders(companyId, rows.map((r) => r.salesOrderReference));
+      const salesOrderQuery = String(query.salesOrder || '').trim().toLowerCase();
+      const customerQuery = String(query.customer || '').trim().toLowerCase();
       return rows.map((r) => ({
         orderNumber: r.orderNumber,
+        salesOrder: salesOrderLabel(r.salesOrderReference, labels),
         productName: r.productName,
         plannedQuantity: r.plannedQuantity,
-        producedQuantity: r.producedQuantity,
+        producedQuantity: reportedGoodQty(r),
         status: r.status,
         startDate: r.startDate,
         dueDate: r.dueDate
-      }));
+      })).filter((row) => {
+        if (salesOrderQuery && !String(row.salesOrder).toLowerCase().includes(salesOrderQuery)) return false;
+        if (customerQuery && !String(row.salesOrder).toLowerCase().includes(customerQuery)) return false;
+        return true;
+      });
     }
   },
 
@@ -97,24 +186,35 @@ const reports = {
     filterDefs: [],
     columns: [
       { key: 'orderNumber', label: 'Work Order' },
+      { key: 'salesOrder', label: 'Sales Order' },
       { key: 'productName', label: 'Item' },
       { key: 'plannedQuantity', label: 'Qty', type: 'number' },
       { key: 'status', label: 'Status' },
       { key: 'startDate', label: 'Planned Start', type: 'date' }
     ],
     async build(companyId) {
-      return prisma.manufacturingProductionOrder.findMany({
+      const rows = await prisma.manufacturingProductionOrder.findMany({
         where: { companyId, status: { in: OPEN_STATUSES } },
         orderBy: { startDate: 'asc' },
         take: 500,
         select: {
           orderNumber: true,
+          salesOrderReference: true,
           productName: true,
           plannedQuantity: true,
           status: true,
           startDate: true
         }
       });
+      const labels = await labelSalesOrders(companyId, rows.map((r) => r.salesOrderReference));
+      return rows.map((r) => ({
+        orderNumber: r.orderNumber,
+        salesOrder: salesOrderLabel(r.salesOrderReference, labels),
+        productName: r.productName,
+        plannedQuantity: r.plannedQuantity,
+        status: r.status,
+        startDate: r.startDate
+      }));
     }
   },
 
@@ -123,24 +223,35 @@ const reports = {
     filterDefs: [],
     columns: [
       { key: 'orderNumber', label: 'Work Order' },
+      { key: 'salesOrder', label: 'Sales Order' },
       { key: 'productName', label: 'Item' },
       { key: 'plannedQuantity', label: 'Qty', type: 'number' },
       { key: 'producedQuantity', label: 'Produced', type: 'number' },
       { key: 'status', label: 'Status' }
     ],
     async build(companyId) {
-      return prisma.manufacturingProductionOrder.findMany({
+      const rows = await prisma.manufacturingProductionOrder.findMany({
         where: { companyId, status: { in: WIP_STATUSES } },
         orderBy: { updatedAt: 'desc' },
         take: 500,
         select: {
           orderNumber: true,
+          salesOrderReference: true,
           productName: true,
           plannedQuantity: true,
           producedQuantity: true,
           status: true
         }
       });
+      const labels = await labelSalesOrders(companyId, rows.map((r) => r.salesOrderReference));
+      return rows.map((r) => ({
+        orderNumber: r.orderNumber,
+        salesOrder: salesOrderLabel(r.salesOrderReference, labels),
+        productName: r.productName,
+        plannedQuantity: r.plannedQuantity,
+        producedQuantity: r.producedQuantity,
+        status: r.status
+      }));
     }
   },
 
@@ -149,6 +260,7 @@ const reports = {
     filterDefs: dateFilters(),
     columns: [
       { key: 'orderNumber', label: 'Work Order' },
+      { key: 'salesOrder', label: 'Sales Order' },
       { key: 'productName', label: 'Item' },
       { key: 'plannedQuantity', label: 'Qty', type: 'number' },
       { key: 'producedQuantity', label: 'Produced', type: 'number' },
@@ -156,7 +268,7 @@ const reports = {
     ],
     async build(companyId, query) {
       const { from, to } = range(query, 90);
-      return prisma.manufacturingProductionOrder.findMany({
+      const rows = await prisma.manufacturingProductionOrder.findMany({
         where: {
           companyId,
           status: { in: DONE_STATUSES },
@@ -166,20 +278,36 @@ const reports = {
         take: 500,
         select: {
           orderNumber: true,
+          salesOrderReference: true,
           productName: true,
           plannedQuantity: true,
           producedQuantity: true,
           actualEndDate: true
         }
       });
+      const labels = await labelSalesOrders(companyId, rows.map((r) => r.salesOrderReference));
+      return rows.map((r) => ({
+        orderNumber: r.orderNumber,
+        salesOrder: salesOrderLabel(r.salesOrderReference, labels),
+        productName: r.productName,
+        plannedQuantity: r.plannedQuantity,
+        producedQuantity: r.producedQuantity,
+        actualEndDate: r.actualEndDate
+      }));
     }
   },
 
   'job-card-summary': {
     doctype: 'Job Card Summary',
-    filterDefs: dateFilters(),
+    dateBasis: 'Job card created date',
+    filterDefs: [
+      { key: 'from', label: 'Created from', type: 'date' },
+      { key: 'to', label: 'Created to', type: 'date' }
+    ],
     columns: [
       { key: 'workOrderNumber', label: 'Job Card' },
+      { key: 'productionOrder', label: 'Work Order' },
+      { key: 'salesOrder', label: 'Sales Order' },
       { key: 'operationName', label: 'Operation' },
       { key: 'plannedQuantity', label: 'For Qty', type: 'number' },
       { key: 'completedQuantity', label: 'Completed', type: 'number' },
@@ -190,23 +318,43 @@ const reports = {
       const { from, to } = range(query);
       const rows = await prisma.manufacturingWorkOrder.findMany({
         where: { companyId, createdAt: { gte: from, lte: to } },
-        include: { workCenter: { select: { name: true } } },
+        include: {
+          workCenter: { select: { name: true } },
+          productionOrder: { select: { orderNumber: true, salesOrderReference: true, status: true } }
+        },
         orderBy: { createdAt: 'desc' },
         take: 500
       });
-      return rows.map((r) => ({
-        workOrderNumber: r.workOrderNumber,
-        operationName: r.operationName,
-        plannedQuantity: r.plannedQuantity,
-        completedQuantity: r.completedQuantity,
-        status: r.status,
-        workCenterId: r.workCenter?.name || r.workCenterId
-      }));
+      const labels = await labelSalesOrders(
+        companyId,
+        rows.map((r) => r.productionOrder?.salesOrderReference)
+      );
+      return rows.map((r) => {
+        const parentCancelled = r.productionOrder?.status === 'Cancelled';
+        const planned = Number(r.plannedQuantity || 0);
+        const completed = Number(r.completedQuantity || 0);
+        const status = parentCancelled ? 'Cancelled' : r.status;
+        const completedQuantity =
+          !parentCancelled && ['Completed', 'Closed'].includes(String(r.status)) && completed <= 0 && planned > 0
+            ? planned
+            : completed;
+        return {
+          workOrderNumber: r.workOrderNumber,
+          productionOrder: r.productionOrder?.orderNumber || '',
+          salesOrder: salesOrderLabel(r.productionOrder?.salesOrderReference, labels),
+          operationName: r.operationName,
+          plannedQuantity: planned,
+          completedQuantity,
+          status,
+          workCenterId: r.workCenter?.name || r.workCenterId
+        };
+      });
     }
   },
 
   'downtime-analysis': {
     doctype: 'Downtime Analysis',
+    dateBasis: 'Downtime start',
     filterDefs: dateFilters(),
     columns: [
       { key: 'name', label: 'ID' },
@@ -232,39 +380,6 @@ const reports = {
         minutes: Math.max(0, (new Date(r.toTime) - new Date(r.fromTime)) / 60000),
         stopReason: r.stopReason || ''
       }));
-    }
-  },
-
-  'bom-search': {
-    doctype: 'BOM Search',
-    filterDefs: [{ key: 'search', label: 'Item / BOM', type: 'data' }],
-    columns: [
-      { key: 'bomNumber', label: 'BOM' },
-      { key: 'productName', label: 'Item' },
-      { key: 'version', label: 'Version' },
-      { key: 'status', label: 'Status' },
-      { key: 'totalEstimatedCost', label: 'Total Cost', type: 'currency' }
-    ],
-    async build(companyId, query) {
-      const where = { companyId };
-      if (query.search) {
-        where.OR = [
-          { bomNumber: { contains: String(query.search), mode: 'insensitive' } },
-          { productName: { contains: String(query.search), mode: 'insensitive' } }
-        ];
-      }
-      return prisma.manufacturingBOM.findMany({
-        where,
-        orderBy: { updatedAt: 'desc' },
-        take: 500,
-        select: {
-          bomNumber: true,
-          productName: true,
-          version: true,
-          status: true,
-          totalEstimatedCost: true
-        }
-      });
     }
   },
 
@@ -309,6 +424,7 @@ const reports = {
 
   'production-analytics': {
     doctype: 'Production Analytics',
+    dateBasis: 'Work order created date',
     filterDefs: dateFilters(),
     columns: [
       { key: 'status', label: 'Status' },
@@ -356,52 +472,56 @@ const reports = {
 
   'work-order-consumed-materials': {
     doctype: 'Work Order Consumed Materials',
-    filterDefs: dateFilters(),
+    dateBasis: 'Material issue date',
+    filterDefs: [
+      { key: 'from', label: 'Issue date from', type: 'date' },
+      { key: 'to', label: 'Issue date to', type: 'date' }
+    ],
     columns: [
       { key: 'orderNumber', label: 'Work Order' },
       { key: 'componentName', label: 'Item' },
-      { key: 'consumedQuantity', label: 'Consumed Qty', type: 'number' },
+      { key: 'issuedQuantity', label: 'Issued', type: 'number' },
+      { key: 'returnedQuantity', label: 'Returned', type: 'number' },
+      { key: 'netConsumed', label: 'Net consumed', type: 'number' },
       { key: 'unitOfMeasure', label: 'UOM' },
-      { key: 'consumptionDate', label: 'Date', type: 'date' }
+      { key: 'consumptionDate', label: 'Issue date', type: 'date' }
     ],
     async build(companyId, query) {
       const { from, to } = range(query, 90);
-      // Prefer issued materials (live production path). Fall back to consumption rows.
       const issues = await prisma.manufacturingMaterialIssue.findMany({
         where: {
           companyId,
-          OR: [
-            { issueDate: { gte: from, lte: to } },
-            { createdAt: { gte: from, lte: to } }
-          ]
+          issueDate: { gte: from, lte: to },
+          productionOrder: { status: { not: 'Cancelled' } }
         },
         include: {
-          productionOrder: { select: { orderNumber: true } }
+          productionOrder: { select: { orderNumber: true, status: true } }
         },
         orderBy: { issueDate: 'desc' },
         take: 500
       });
-      if (issues.length) {
-        return issues.map((r) => ({
-          orderNumber: r.productionOrder?.orderNumber || '',
-          componentName: r.componentName || '',
-          consumedQuantity: r.issuedQuantity,
-          unitOfMeasure: r.unitOfMeasure || '',
-          consumptionDate: r.issueDate || r.createdAt
-        }));
+      const grouped = new Map();
+      for (const issue of issues) {
+        const key = `${issue.productionOrderId}|${issue.componentId}|${issue.unitOfMeasure || ''}`;
+        const row = grouped.get(key) || {
+          orderNumber: issue.productionOrder?.orderNumber || '',
+          componentName: issue.componentName || '',
+          issuedQuantity: 0,
+          returnedQuantity: 0,
+          unitOfMeasure: issue.unitOfMeasure || '',
+          consumptionDate: issue.issueDate
+        };
+        const qty = Number(issue.issuedQuantity || 0);
+        if (String(issue.status) === 'Returned') row.returnedQuantity += qty;
+        else row.issuedQuantity += qty;
+        if (issue.issueDate && (!row.consumptionDate || issue.issueDate > row.consumptionDate)) {
+          row.consumptionDate = issue.issueDate;
+        }
+        grouped.set(key, row);
       }
-      const rows = await prisma.manufacturingMaterialConsumption.findMany({
-        where: { companyId, consumptionDate: { gte: from, lte: to } },
-        include: { productionOrder: { select: { orderNumber: true } } },
-        orderBy: { consumptionDate: 'desc' },
-        take: 500
-      });
-      return rows.map((r) => ({
-        orderNumber: r.productionOrder?.orderNumber || '',
-        componentName: r.componentName,
-        consumedQuantity: r.consumedQuantity,
-        unitOfMeasure: r.unitOfMeasure,
-        consumptionDate: r.consumptionDate
+      return [...grouped.values()].map((row) => ({
+        ...row,
+        netConsumed: Math.max(0, row.issuedQuantity - row.returnedQuantity)
       }));
     }
   },
@@ -432,6 +552,208 @@ const reports = {
       } catch {
         return [];
       }
+    }
+  },
+
+  'sales-order-production-status': {
+    doctype: 'Sales Order Production Status',
+    dateBasis: 'Sales order date',
+    filterDefs: [
+      { key: 'from', label: 'Order date from', type: 'date' },
+      { key: 'to', label: 'Order date to', type: 'date' },
+      { key: 'salesOrder', label: 'Sales Order', type: 'data' },
+      { key: 'customer', label: 'Customer', type: 'data' }
+    ],
+    columns: [
+      { key: 'customerName', label: 'Customer' },
+      { key: 'salesOrder', label: 'Sales Order' },
+      { key: 'item', label: 'Item' },
+      { key: 'orderedQty', label: 'Ordered Qty', type: 'number' },
+      { key: 'completedQty', label: 'Completed Qty', type: 'number' },
+      { key: 'expectedDelivery', label: 'Expected Delivery', type: 'date' },
+      { key: 'status', label: 'Status' },
+      { key: 'dispatch', label: 'Dispatch' }
+    ],
+    async build(companyId, query) {
+      const { from, to } = range(query);
+      const where = {
+        companyId,
+        orderType: 'Sales Order',
+        isDeleted: false,
+        orderDate: { gte: from, lte: to }
+      };
+      const customer = contains(query, 'customer');
+      const salesOrder = contains(query, 'salesOrder');
+      if (customer) where.customerName = customer;
+      if (salesOrder) where.orderNumber = salesOrder;
+      const orders = await prisma.order.findMany({
+        where,
+        include: { items: { select: { productId: true, productName: true, quantity: true } } },
+        orderBy: { orderDate: 'desc' },
+        take: 200
+      });
+      const ids = orders.map((order) => order.id);
+      const workOrders = ids.length
+        ? await prisma.manufacturingProductionOrder.findMany({
+            where: {
+              companyId,
+              salesOrderReference: { in: ids },
+              status: { not: 'Cancelled' }
+            },
+            include: {
+              workOrders: { select: { completedQuantity: true, status: true, sequence: true } }
+            }
+          })
+        : [];
+      const deliveries = ids.length
+        ? await prisma.delivery.findMany({
+            where: { companyId, salesOrderId: { in: ids }, isDeleted: false },
+            select: { salesOrderId: true, deliveryNumber: true, deliveryStatus: true }
+          })
+        : [];
+      const producedByOrderProduct = new Map();
+      for (const workOrder of workOrders) {
+        const key = `${workOrder.salesOrderReference}|${workOrder.productId}`;
+        producedByOrderProduct.set(
+          key,
+          (producedByOrderProduct.get(key) || 0) + reportedGoodQty(workOrder)
+        );
+      }
+      const dispatchByOrder = new Map();
+      for (const delivery of deliveries) {
+        const label = [delivery.deliveryNumber, delivery.deliveryStatus].filter(Boolean).join(' ');
+        const prev = dispatchByOrder.get(delivery.salesOrderId) || [];
+        prev.push(label);
+        dispatchByOrder.set(delivery.salesOrderId, prev);
+      }
+      return orders.flatMap((order) => {
+        const lines = order.items.length ? order.items : [{ productId: '', productName: '', quantity: 0 }];
+        return lines.map((line) => ({
+          customerName: order.customerName,
+          salesOrder: order.orderNumber,
+          item: line.productName || '',
+          orderedQty: Number(line.quantity || 0),
+          completedQty: producedByOrderProduct.get(`${order.id}|${line.productId}`) || 0,
+          expectedDelivery: order.expectedDeliveryDate,
+          status: order.orderStatus,
+          dispatch: (dispatchByOrder.get(order.id) || []).join(', ')
+        }));
+      });
+    }
+  },
+
+  'job-costing': {
+    doctype: 'Job Costing',
+    dateBasis: 'Planned start date',
+    filterDefs: workOrderSummaryFilters(),
+    columns: [
+      { key: 'orderNumber', label: 'Work Order' },
+      { key: 'salesOrder', label: 'Sales Order' },
+      { key: 'productName', label: 'Item' },
+      { key: 'status', label: 'Status' },
+      { key: 'plannedQuantity', label: 'Qty', type: 'number' },
+      { key: 'producedQuantity', label: 'Manufactured', type: 'number' },
+      { key: 'materialCost', label: 'Material', type: 'currency' },
+      { key: 'operatingCost', label: 'Operating', type: 'currency' },
+      { key: 'overhead', label: 'Overhead', type: 'currency' },
+      { key: 'additionalCost', label: 'Scrap', type: 'currency' },
+      { key: 'totalCost', label: 'Total', type: 'currency' },
+      { key: 'unitCost', label: 'Cost / unit', type: 'currency' },
+      { key: 'costBasis', label: 'Cost basis' }
+    ],
+    async build(companyId, query) {
+      const { from, to } = range(query);
+      const where = { companyId, startDate: { gte: from, lte: to } };
+      const status = String(query.status || '');
+      if (WO_STATUS_OPTIONS.some((option) => option.value && option.value === status)) {
+        where.status = status;
+      }
+      const workOrder = contains(query, 'workOrder');
+      const item = contains(query, 'item');
+      if (workOrder) where.orderNumber = workOrder;
+      if (item) where.productName = item;
+      const orders = await prisma.manufacturingProductionOrder.findMany({
+        where,
+        include: {
+          bom: {
+            include: {
+              components: { include: { component: { select: { costPrice: true } } } }
+            }
+          },
+          routing: {
+            include: {
+              operations: {
+                include: {
+                  workCenter: { select: { costPerHour: true } },
+                  machine: { select: { hourlyOperatingCost: true } }
+                }
+              }
+            }
+          },
+          materialIssues: { include: { component: { select: { costPrice: true } } } },
+          materialReservations: {
+            include: {
+              component: { select: { costPrice: true } },
+              materialIssues: true
+            }
+          },
+          workOrders: {
+            include: {
+              workCenter: { select: { costPerHour: true } },
+              machine: { select: { hourlyOperatingCost: true } }
+            }
+          },
+          scraps: { select: { cost: true } }
+        },
+        orderBy: { startDate: 'asc' },
+        take: 200
+      });
+      const labels = await labelSalesOrders(companyId, orders.map((order) => order.salesOrderReference));
+      const salesOrderQuery = String(query.salesOrder || '').trim().toLowerCase();
+      const customerQuery = String(query.customer || '').trim().toLowerCase();
+      return orders.map((order) => {
+        const cost = workflow.orderCostBreakdown(order);
+        const issued = (order.materialIssues || []).some(
+          (issue) => String(issue.status) !== 'Returned' && Number(issue.issuedQuantity || 0) > 0
+        );
+        const bomQty = Number(order.bom?.quantity || 1) || 1;
+        const scale = Number(order.plannedQuantity || 0) / bomQty;
+        let material = money(cost.materialCost);
+        let operating = money(Number(cost.laborCost || 0) + Number(cost.machineCost || 0));
+        if (!issued && order.bom) {
+          const raw = Number(order.bom.rawMaterialCost || 0);
+          const storedOperating = Number(order.bom.operatingCost || 0);
+          if (!material && raw > 0) material = money(raw * scale);
+          if (!operating && storedOperating > 0) operating = money(storedOperating * scale);
+          if (!material && !operating && Number(order.bom.totalEstimatedCost || 0) > 0) {
+            material = money(Number(order.bom.totalEstimatedCost) * scale);
+          }
+        }
+        const overhead = money(cost.overhead);
+        const scrap = money(cost.additionalCost);
+        const total = money(material + operating + overhead + scrap);
+        const made = Number(order.producedQuantity || 0);
+        const unitQty = made > 0 ? made : Number(order.plannedQuantity || 0);
+        return {
+          orderNumber: order.orderNumber,
+          salesOrder: salesOrderLabel(order.salesOrderReference, labels),
+          productName: order.productName,
+          status: order.status,
+          plannedQuantity: order.plannedQuantity,
+          producedQuantity: made,
+          materialCost: material,
+          operatingCost: operating,
+          overhead,
+          additionalCost: scrap,
+          totalCost: total,
+          unitCost: unitQty > 0 ? money(total / unitQty) : total,
+          costBasis: issued ? 'Issued materials' : 'BOM estimate'
+        };
+      }).filter((row) => {
+        if (salesOrderQuery && !String(row.salesOrder).toLowerCase().includes(salesOrderQuery)) return false;
+        if (customerQuery && !String(row.salesOrder).toLowerCase().includes(customerQuery)) return false;
+        return true;
+      });
     }
   },
 
@@ -474,7 +796,7 @@ async function runReport(name, companyId, query = {}) {
     throw error;
   }
   const rows = await def.build(companyId, query);
-  return pack(name, def.doctype, def.columns, def.filterDefs, query, rows);
+  return pack(name, def.doctype, def.columns, def.filterDefs, query, rows, def.dateBasis || '');
 }
 
 function reportNames() {

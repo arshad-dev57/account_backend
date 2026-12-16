@@ -1113,13 +1113,23 @@ const createResource = wrap(async (req, res) => {
     const settings = await workflow.companySettings(tx, req.mfg.companyId);
     const allowNegative = Boolean(settings.allowNegativeInventory);
     if (key === 'material-issues' && row.fromLocationId && row.componentId) {
+      const issueProduct = await tx.product.findFirst({
+        where: { id: row.componentId, companyId: req.mfg.companyId },
+        select: { costPrice: true }
+      });
       await workflow.postStockOut(tx, {
         companyId: req.mfg.companyId,
         productId: row.componentId,
         locationId: row.fromLocationId,
         qty: row.issuedQuantity,
         productName: row.componentName,
-        allowNegative
+        allowNegative,
+        createdBy: req.mfg.userId,
+        reference: row.productionOrderId || row.id,
+        reason: 'Production Issue (Material Issue)',
+        notes: row.componentName ? `Material issue: ${row.componentName}` : null,
+        unitCost: issueProduct?.costPrice != null ? Number(issueProduct.costPrice) : undefined,
+        accountingReasonKey: 'production_issue'
       });
       if (row.reservationId) {
         const reservation = await tx.manufacturingMaterialReservation.findUnique({
@@ -1148,7 +1158,10 @@ const createResource = wrap(async (req, res) => {
         productId: row.productId,
         locationId: row.locationId,
         qty: row.quantity,
-        productName: row.productName
+        productName: row.productName,
+        createdBy: req.mfg.userId,
+        reference: row.productionOrderId || row.id,
+        reason: 'Production Receipt (By-Product)'
       });
       await tx.manufacturingByProduct.update({
         where: { id: row.id },
@@ -1384,20 +1397,77 @@ const releaseOrder = wrap(async (req, res) => {
         });
       }
     }
-    if (order.routing?.operations?.length && order.workOrders.length === 0) {
+    // Job Cards: routing ops → BOM ops → fallback "Manufacture".
+    if (order.workOrders.length === 0) {
       const fgProduct = await tx.product.findFirst({
         where: { id: order.productId },
         select: { id: true, name: true, stockUnitName: true }
       });
-      for (const op of order.routing.operations) {
+      const bomItems = (order.bom?.components || []).map((c) => ({
+        itemCode: c.componentId,
+        itemName: c.componentName,
+        uom: c.unitOfMeasure || 'Nos',
+        sourceWarehouse: order.sourceWarehouseId || null,
+        requiredQty: workflow.requiredComponentQty(c, order.plannedQuantity),
+        transferredQty: 0,
+        consumedQty: 0
+      }));
+
+      const resolveWorkCenterId = async (raw) => {
+        if (!raw) return null;
+        const key = String(raw).trim();
+        if (!key) return null;
+        const found = await tx.manufacturingWorkCenter.findFirst({
+          where: {
+            companyId,
+            OR: [
+              { id: key },
+              { name: { equals: key, mode: 'insensitive' } },
+              { workCenterCode: { equals: key, mode: 'insensitive' } }
+            ]
+          },
+          select: { id: true }
+        });
+        return found?.id || null;
+      };
+
+      let ops = [];
+      if (order.routing?.operations?.length) {
+        ops = order.routing.operations.map((op) => ({
+          operationName: op.operationName,
+          sequence: op.sequence || 1,
+          workCenterId: op.workCenterId || null,
+          machineId: op.machineId || null
+        }));
+      } else {
+        const bomOps = Array.isArray(order.bom?.operations) ? order.bom.operations : [];
+        for (let i = 0; i < bomOps.length; i += 1) {
+          const op = bomOps[i] || {};
+          const name = String(op.operation || op.operationName || '').trim();
+          if (!name) continue;
+          ops.push({
+            operationName: name,
+            sequence: Number(op.sequenceId || op.sequence || i + 1),
+            workCenterId: await resolveWorkCenterId(
+              op.workstation || op.workCenterId || op.workstationId
+            ),
+            machineId: null
+          });
+        }
+      }
+      if (!ops.length) {
+        ops = [{ operationName: 'Manufacture', sequence: 1, workCenterId: null, machineId: null }];
+      }
+
+      for (const op of ops) {
         await tx.manufacturingWorkOrder.create({
           data: {
-            workOrderNumber: await nextNumber(tx.manufacturingWorkOrder, 'workOrderNumber', 'WO', companyId),
+            workOrderNumber: await nextNumber(tx.manufacturingWorkOrder, 'workOrderNumber', 'JC', companyId),
             productionOrderId: order.id,
             operationName: op.operationName,
-            sequence: op.sequence,
-            workCenterId: op.workCenterId,
-            machineId: op.machineId,
+            sequence: op.sequence || 1,
+            workCenterId: op.workCenterId || null,
+            machineId: op.machineId || null,
             plannedQuantity: order.plannedQuantity,
             completedQuantity: 0,
             pendingQty: order.plannedQuantity,
@@ -1412,6 +1482,10 @@ const releaseOrder = wrap(async (req, res) => {
             sourceWarehouse: order.sourceWarehouseId || null,
             wipWarehouse: order.wipWarehouseId || order.sourceWarehouseId || null,
             targetWarehouse: order.finishedGoodsWarehouseId || order.sourceWarehouseId || null,
+            items: bomItems,
+            qualityInspectionTemplate:
+              order.bom?.qualityInspectionTemplate ||
+              (order.bom?.inspectionRequired ? 'Required' : null),
             createdBy: userId,
             companyId
           }
@@ -1424,7 +1498,11 @@ const releaseOrder = wrap(async (req, res) => {
         productId: order.productId,
         productName: order.productName,
         quantity: order.plannedQuantity,
-        currentOperation: order.routing?.operations?.[0]?.operationName || null,
+        currentOperation:
+          order.routing?.operations?.[0]?.operationName ||
+          (Array.isArray(order.bom?.operations) && order.bom.operations[0]
+            ? order.bom.operations[0].operation || order.bom.operations[0].operationName
+            : null),
         workCenterId: order.routing?.operations?.[0]?.workCenterId || null,
         locationId: order.wipWarehouseId || order.locationId,
         startTime: new Date(),
@@ -1434,9 +1512,10 @@ const releaseOrder = wrap(async (req, res) => {
         companyId
       }
     });
+    // Actual Start belongs to shop-floor Start — not Release.
     await tx.manufacturingProductionOrder.update({
       where: { id: order.id },
-      data: { status: 'Released', actualStartDate: new Date(), updatedBy: userId }
+      data: { status: 'Released', updatedBy: userId }
     });
     await workflow.recordHistory(tx, {
       entityType: 'production-order',
@@ -1458,16 +1537,35 @@ const setOrderStatus = (nextStatus, extra = {}) =>
     if (workflow.canonicalStatus(order.status) === next && next !== 'Cancelled') {
       return ok(res, serializeRow('production-orders', order));
     }
-    const updated = await prisma.$transaction(async (tx) => {
+    await prisma.$transaction(async (tx) => {
       if (next === 'Cancelled') {
-        await workflow.releaseRemainingReservations(tx, order, req.mfg.companyId);
+        await workflow.reverseFinishedGoodsReceipt(tx, order, {
+          companyId: req.mfg.companyId,
+          userId: req.mfg.userId
+        });
+        await workflow.reverseIssuedMaterials(tx, order, {
+          companyId: req.mfg.companyId,
+          userId: req.mfg.userId,
+          reason: 'Cancel Production Issue'
+        });
+        await workflow.releaseRemainingReservations(tx, order, req.mfg.companyId, {
+          cancelled: true
+        });
+        await workflow.cancelChildJobCards(tx, order, req.mfg.userId);
       }
-      const row = await tx.manufacturingProductionOrder.update({
+      await tx.manufacturingProductionOrder.update({
         where: { id: order.id },
         data: {
           status: next,
           updatedBy: req.mfg.userId,
           notes: req.body?.reason ? `${order.notes || ''}\n${req.body.reason}`.trim() : order.notes,
+          ...(next === 'Cancelled'
+            ? {
+                inventoryPosted: false,
+                producedQuantity: 0,
+                remainingQuantity: Number(order.plannedQuantity || 0)
+              }
+            : {}),
           ...extra(order, req)
         }
       });
@@ -1480,9 +1578,8 @@ const setOrderStatus = (nextStatus, extra = {}) =>
         createdBy: req.mfg.userId,
         companyId: req.mfg.companyId
       });
-      return row;
     });
-    return ok(res, serializeRow('production-orders', updated));
+    return ok(res, serializeRow('production-orders', await loadOrder(req.mfg.companyId, order.id)));
   });
 
 const pauseOrder = setOrderStatus('Paused', () => ({}));
@@ -1545,20 +1642,124 @@ const completeOrder = wrap(async (req, res) => {
   const nextStatus = remaining <= 0 ? 'Completed' : 'Partially Completed';
   const warehouseId = emptyToNull(req.body?.warehouseId) || order.finishedGoodsWarehouseId || order.locationId;
   if (!warehouseId) return fail(res, 400, 'Finished goods warehouse is required');
+  const reservations = order.materialReservations || [];
+  if ((order.bom?.components || []).length && !reservations.length) {
+    return fail(
+      res,
+      400,
+      'Cannot receive finished goods until the Work Order is released and materials are reserved/issued.'
+    );
+  }
+  if (!workflow.materialsIssueComplete(reservations)) {
+    return fail(
+      res,
+      400,
+      'Cannot receive finished goods until all required materials are issued. Use Issue Materials first.'
+    );
+  }
+  if (order.bom?.inspectionRequired) {
+    const passedQi = (order.qualityInspections || []).some(
+      (qi) => String(qi.result || '') === 'Passed'
+    );
+    if (!passedQi) {
+      return fail(
+        res,
+        400,
+        'Quality Inspection must Pass before receiving finished goods for this BOM.'
+      );
+    }
+  }
+  const costBreak = workflow.orderCostBreakdown(order);
+  const bomUnit =
+    order.bom?.totalEstimatedCost != null && Number(order.bom.quantity || 0) > 0
+      ? Number(order.bom.totalEstimatedCost) / Number(order.bom.quantity)
+      : 0;
+  // GL / WIP: value FG from actual issued materials so WIP clears (BOM estimate can diverge).
+  const issuedMaterialCost = Number(costBreak.materialCost || 0);
+  const allocBase = Math.max(planned, produced, thisReceipt) || 1;
+  const issuedUnit =
+    issuedMaterialCost > 0 ? issuedMaterialCost / allocBase : 0;
+  // Prefer issued material valuation for stock + JE; fall back to BOM / product cost.
+  const unitCost =
+    issuedUnit > 0
+      ? issuedUnit
+      : bomUnit > 0
+        ? bomUnit
+        : Number(costBreak.unitCost || 0) > 0
+          ? Number(costBreak.unitCost)
+          : order.product?.costPrice != null
+            ? Number(order.product.costPrice)
+            : undefined;
   const updated = await prisma.$transaction(async (tx) => {
     await workflow.postStockIn(tx, {
       companyId: req.mfg.companyId,
       productId: order.productId,
       locationId: warehouseId,
       qty: thisReceipt,
-      productName: order.productName
+      productName: order.productName,
+      createdBy: req.mfg.userId,
+      reference: order.orderNumber || order.id,
+      reason: 'Production Receipt',
+      notes: `Finished goods received against ${order.orderNumber || order.id}`,
+      unitCost,
+      accountingReasonKey: 'production_receipt'
     });
+    if (unitCost != null && Number.isFinite(unitCost) && unitCost > 0) {
+      await tx.product.update({
+        where: { id: order.productId },
+        data: { costPrice: unitCost }
+      }).catch(() => null);
+    }
     if (nextStatus === 'Completed') {
       await workflow.releaseRemainingReservations(tx, order, req.mfg.companyId);
       await tx.manufacturingWIP.updateMany({
         where: { productionOrderId: order.id, status: 'InProgress' },
         data: { status: 'Completed', updatedBy: req.mfg.userId }
       });
+      // Keep Job Cards in sync with WO completion (status/qty must not stay 0/Completed).
+      const jobCards = await tx.manufacturingWorkOrder.findMany({
+        where: {
+          productionOrderId: order.id,
+          status: { notIn: ['Cancelled'] }
+        }
+      });
+      for (const jc of jobCards) {
+        const alreadyQty = Number(jc.completedQuantity || 0);
+        const qty = alreadyQty > 0 ? alreadyQty : produced;
+        const plannedJc = Number(jc.plannedQuantity || planned);
+        const start = jc.startTime ? new Date(jc.startTime) : new Date();
+        const end = jc.endTime ? new Date(jc.endTime) : new Date();
+        const mins = Math.max(0, (end.getTime() - start.getTime()) / 60000);
+        const prevLogs = Array.isArray(jc.timeLogs) ? jc.timeLogs : [];
+        const needsLog = alreadyQty <= 0 && prevLogs.length === 0;
+        await tx.manufacturingWorkOrder.update({
+          where: { id: jc.id },
+          data: {
+            status: 'Completed',
+            completedQuantity: qty,
+            manufacturedQty: qty,
+            pendingQty: Math.max(0, plannedJc - qty),
+            endTime: jc.endTime || end,
+            startTime: jc.startTime || start,
+            timeLogs: needsLog
+              ? [
+                  ...prevLogs,
+                  {
+                    fromTime: start.toISOString(),
+                    toTime: end.toISOString(),
+                    timeInMins: Math.round(mins * 100) / 100,
+                    completedQty: qty,
+                    note: 'Auto-closed on Work Order Complete & Receive FG'
+                  }
+                ]
+              : prevLogs,
+            totalTimeInMins: needsLog
+              ? Math.round((Number(jc.totalTimeInMins || 0) + mins) * 100) / 100
+              : Math.round(Number(jc.totalTimeInMins || 0) * 100) / 100,
+            updatedBy: req.mfg.userId
+          }
+        });
+      }
     } else {
       await tx.manufacturingWorkOrder.updateMany({
         where: {
@@ -1848,13 +2049,38 @@ const workOrderAction = (action) =>
       }
       await prisma.$transaction(async (tx) => {
         if (shouldReceiveFg) {
+          const fullParent = await loadOrder(req.mfg.companyId, parent.id).catch(() => parent);
+          const costBreak = workflow.orderCostBreakdown(fullParent);
+          const bomUnit =
+            fullParent.bom?.totalEstimatedCost != null && Number(fullParent.bom.quantity || 0) > 0
+              ? Number(fullParent.bom.totalEstimatedCost) / Number(fullParent.bom.quantity)
+              : 0;
+          const unitCost =
+            bomUnit > 0
+              ? bomUnit
+              : Number(costBreak.unitCost || 0) > 0
+                ? Number(costBreak.unitCost)
+                : fullParent.product?.costPrice != null
+                  ? Number(fullParent.product.costPrice)
+                  : undefined;
           await workflow.postStockIn(tx, {
             companyId: req.mfg.companyId,
             productId: parent.productId,
             locationId: parent.finishedGoodsWarehouseId || parent.locationId,
             qty: fgQty,
-            productName: parent.productName
+            productName: parent.productName,
+            createdBy: req.mfg.userId,
+            reference: parent.orderNumber || parent.id,
+            reason: 'Production Receipt',
+            notes: `Finished goods received against ${parent.orderNumber || parent.id}`,
+            unitCost
           });
+          if (unitCost != null && Number.isFinite(unitCost) && unitCost > 0) {
+            await tx.product.update({
+              where: { id: parent.productId },
+              data: { costPrice: unitCost }
+            }).catch(() => null);
+          }
           await workflow.releaseRemainingReservations(tx, parent, req.mfg.companyId);
           await tx.manufacturingWIP.updateMany({
             where: { productionOrderId: parent.id, status: 'InProgress' },
@@ -1890,7 +2116,7 @@ const productDefaults = wrap(async (req, res) => {
     prisma.manufacturingBOM.findFirst({
       where: { companyId: req.mfg.companyId, productId: product.id, status: { in: ['Active', 'Draft'] } },
       include: { components: true },
-      orderBy: [{ status: 'asc' }, { updatedAt: 'desc' }]
+      orderBy: [{ isDefault: 'desc' }, { status: 'asc' }, { updatedAt: 'desc' }]
     }),
     prisma.manufacturingRouting.findFirst({
       where: { companyId: req.mfg.companyId, productId: product.id, status: { in: ['Active', 'Draft'] } },
@@ -1915,6 +2141,92 @@ const productDefaults = wrap(async (req, res) => {
     settings: settings?.settings || {},
     explosion,
     unit: product.stockUnitName || 'pcs'
+  });
+});
+
+/** Defaults for New Job Card when a Work Order is picked: ops, BOM items, QI. */
+const jobCardDefaults = wrap(async (req, res) => {
+  const workOrderId = String(req.query.workOrderId || req.query.productionOrderId || '');
+  if (!workOrderId) return fail(res, 400, 'Work Order is required');
+  const order = await loadOrder(req.mfg.companyId, workOrderId);
+  const qty = toNum(req.query.quantity, order.plannedQuantity || 1);
+  const sourceWh = emptyToNull(order.sourceWarehouseId) || emptyToNull(order.locationId);
+
+  let operations = (order.routing?.operations || [])
+    .slice()
+    .sort((a, b) => Number(a.sequence || 0) - Number(b.sequence || 0))
+    .map((op) => ({
+      name: op.operationName,
+      sequence: op.sequence,
+      workCenterId: op.workCenterId || null,
+      workCenterName: op.workCenter?.name || null,
+      machineId: op.machineId || null,
+      timeRequired: Number(op.setupTime || 0) + Number(op.runTime || 0)
+    }));
+  if (!operations.length) {
+    const bomOps = Array.isArray(order.bom?.operations) ? order.bom.operations : [];
+    operations = bomOps
+      .map((op, idx) => ({
+        name: op.operation || op.operationName || op.name,
+        sequence: Number(op.sequence || idx + 1),
+        workCenterId: op.workCenterId || null,
+        workCenterName: op.workCenterName || null,
+        machineId: op.machineId || null,
+        timeRequired: Number(op.timeInMins || op.timeRequired || op.setupTime || 0) + Number(op.runTime || 0)
+      }))
+      .filter((op) => op.name);
+  }
+  if (!operations.length) {
+    operations = [{ name: 'Manufacture', sequence: 1, workCenterId: null, workCenterName: null, machineId: null, timeRequired: 0 }];
+  }
+
+  // Prefer reservations (post-release); else explode BOM components.
+  let items = (order.materialReservations || []).map((r) => ({
+    itemCode: r.componentId,
+    itemName: r.componentName,
+    uom: r.component?.stockUnitName || 'Nos',
+    sourceWarehouse: emptyToNull(r.locationId) || sourceWh,
+    requiredQty: Number(r.requiredQuantity || 0),
+    transferredQty: 0,
+    consumedQty: 0
+  }));
+  if (!items.length && order.bom?.components?.length) {
+    items = order.bom.components.map((c) => ({
+      itemCode: c.componentId,
+      itemName: c.componentName,
+      uom: c.unitOfMeasure || 'Nos',
+      sourceWarehouse: sourceWh,
+      requiredQty: workflow.requiredComponentQty(c, qty),
+      transferredQty: 0,
+      consumedQty: 0
+    }));
+  }
+
+  const inspectionRequired = Boolean(order.bom?.inspectionRequired);
+  const qualityInspectionTemplate =
+    order.bom?.qualityInspectionTemplate || (inspectionRequired ? 'Required' : null);
+
+  return ok(res, {
+    workOrderId: order.id,
+    orderNumber: order.orderNumber,
+    productId: order.productId,
+    productName: order.productName,
+    bomId: order.bomId,
+    plannedQuantity: order.plannedQuantity,
+    stockUom: order.product?.stockUnitName || 'Nos',
+    sourceWarehouseId: order.sourceWarehouseId,
+    wipWarehouseId: order.wipWarehouseId || order.sourceWarehouseId,
+    finishedGoodsWarehouseId: order.finishedGoodsWarehouseId,
+    salesOrderReference: order.salesOrderReference || null,
+    operations,
+    defaultOperation: operations[0]?.name || 'Manufacture',
+    defaultWorkCenterId: operations[0]?.workCenterId || null,
+    items,
+    inspectionRequired,
+    qualityInspectionTemplate,
+    qualityInspectionHint: inspectionRequired
+      ? 'BOM requires quality inspection. Template is copied here; create the Quality Inspection after saving this Job Card.'
+      : 'No quality inspection required on this BOM. Leave template blank unless you need one.'
   });
 });
 
@@ -2001,15 +2313,27 @@ const issueMaterials = wrap(async (req, res) => {
         err.status = 400;
         throw err;
       }
-      await workflow.postStockOut(tx, {
+      const posted = await workflow.postStockOut(tx, {
         companyId,
         productId: product.id,
         locationId: fromLocationId,
         qty,
         productName: product.name,
         reservedQty: Math.min(qty, reservedNow),
-        allowNegative
+        allowNegative,
+        createdBy: userId,
+        reference: order.orderNumber || order.id,
+        reason: 'Production Issue (Material Issue)',
+        notes: `Material issue: ${product.name}`,
+        unitCost: product.costPrice != null ? Number(product.costPrice) : undefined,
+        accountingReasonKey: 'production_issue'
       });
+      const postedQty = Number(posted?.quantity || 0);
+      if (postedQty <= 0) {
+        const err = new Error(`Could not post stock for ${product.name} (qty ${qty}). Check UOM / quantity.`);
+        err.status = 400;
+        throw err;
+      }
       const row = await tx.manufacturingMaterialIssue.create({
         data: {
           issueNumber: await nextNumber(tx.manufacturingMaterialIssue, 'issueNumber', 'ISS', companyId),
@@ -2017,7 +2341,7 @@ const issueMaterials = wrap(async (req, res) => {
           productionOrderId: order.id,
           componentId: product.id,
           componentName: product.name,
-          issuedQuantity: qty,
+          issuedQuantity: postedQty,
           unitOfMeasure: line.unitOfMeasure || product.stockUnitName || 'pcs',
           fromLocationId,
           toLocationId: order.wipWarehouseId || fromLocationId,
@@ -2031,11 +2355,13 @@ const issueMaterials = wrap(async (req, res) => {
         }
       });
       if (reservation) {
-        const already = (reservation.materialIssues || []).reduce((s, i) => s + Number(i.issuedQuantity || 0), 0) + qty;
+        const already =
+          (reservation.materialIssues || []).reduce((s, i) => s + Number(i.issuedQuantity || 0), 0) +
+          postedQty;
         await tx.manufacturingMaterialReservation.update({
           where: { id: reservation.id },
           data: {
-            status: already >= Number(reservation.requiredQuantity || 0) ? 'Completed' : 'PartiallyReserved'
+            status: already + 1e-9 >= Number(reservation.requiredQuantity || 0) ? 'Completed' : 'PartiallyReserved'
           }
         });
       }
@@ -2056,6 +2382,61 @@ const issueMaterials = wrap(async (req, res) => {
       createdBy: userId,
       companyId
     });
+
+    // Push issued qty onto Job Card lines (Transferred + Consumed). No cross-UOM header total.
+    const allIssues = await tx.manufacturingMaterialIssue.findMany({
+      where: { productionOrderId: order.id, companyId },
+      select: {
+        componentId: true,
+        issuedQuantity: true,
+        componentName: true,
+        unitOfMeasure: true
+      }
+    });
+    const issuedByProduct = new Map();
+    for (const iss of allIssues) {
+      const prev = issuedByProduct.get(iss.componentId) || { qty: 0, uom: null, name: null };
+      issuedByProduct.set(iss.componentId, {
+        qty: prev.qty + Number(iss.issuedQuantity || 0),
+        uom: iss.unitOfMeasure || prev.uom || 'Nos',
+        name: iss.componentName || prev.name
+      });
+    }
+    const jobCards = await tx.manufacturingWorkOrder.findMany({
+      where: { productionOrderId: order.id, companyId }
+    });
+    for (const jc of jobCards) {
+      const items = Array.isArray(jc.items) ? jc.items.map((item) => ({ ...item })) : [];
+      for (const item of items) {
+        const code = item.itemCode || item.componentId || item.productId;
+        const hit = issuedByProduct.get(code);
+        const qty = Number(hit?.qty || 0);
+        item.transferredQty = qty;
+        item.consumedQty = qty;
+        if (!item.uom) item.uom = hit?.uom || item.unitOfMeasure || 'Nos';
+      }
+      for (const [componentId, hit] of issuedByProduct.entries()) {
+        if (items.some((item) => (item.itemCode || item.componentId) === componentId)) continue;
+        items.push({
+          itemCode: componentId,
+          itemName: hit.name,
+          uom: hit.uom || 'Nos',
+          requiredQty: hit.qty,
+          transferredQty: hit.qty,
+          consumedQty: hit.qty,
+          sourceWarehouse: defaultLocation
+        });
+      }
+      await tx.manufacturingWorkOrder.update({
+        where: { id: jc.id },
+        data: {
+          items,
+          transferredQty: 0,
+          updatedBy: userId
+        }
+      });
+    }
+
     return rows;
   });
   return ok(res, created);
@@ -2124,7 +2505,11 @@ const recordByproducts = wrap(async (req, res) => {
           productId: product.id,
           locationId,
           qty,
-          productName: product.name
+          productName: product.name,
+          createdBy: userId,
+          reference: order.orderNumber || order.id,
+          reason: 'Production Receipt (By-Product)',
+          unitCost: product.costPrice != null ? Number(product.costPrice) : undefined
         });
       }
       rows.push(
@@ -2996,6 +3381,7 @@ module.exports = {
   recordByproducts,
   recordOutput,
   productDefaults,
+  jobCardDefaults,
   explodeBom,
   workOrderAction,
   dashboard,

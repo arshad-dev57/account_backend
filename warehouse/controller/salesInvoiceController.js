@@ -6,6 +6,104 @@ const taxCalculationService = require('../../tax/services/taxCalculationService'
 const { fiscalYearGuard } = require('../../middleware/fiscalYearMiddleware');
 const { resolveFiscalYearId } = require('../../utils/fiscalYearHelper');
 
+function splitDocumentNumbers(value) {
+  return String(value || '')
+    .split(/[,;\n]+/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+}
+
+function collectSalesOrderRefs(invoice) {
+  const ids = new Set();
+  const numbers = new Set();
+  if (invoice?.orderId) ids.add(String(invoice.orderId));
+  if (invoice?.order?.id) ids.add(String(invoice.order.id));
+  splitDocumentNumbers(invoice?.orderNumber || invoice?.order?.orderNumber).forEach((number) => numbers.add(number));
+  const linked = String(invoice?.notes || '').match(/__LINKED_ORDERS__:(\[[^\n]*\])/);
+  if (linked) {
+    try {
+      JSON.parse(linked[1]).forEach((id) => {
+        if (id) ids.add(String(id));
+      });
+    } catch {
+      /* notes stay readable even if the link tag is incomplete */
+    }
+  }
+  for (const item of invoice?.items || []) {
+    const tag = String(item?.notes || '').match(/__ORDER_ID__:([0-9a-fA-F-]{36})/);
+    if (tag) ids.add(tag[1]);
+  }
+  return { ids, numbers };
+}
+
+/** Job cards whose work order mentions this invoice's sales order. */
+async function attachJobCardNumbers(companyId, invoices) {
+  const list = (Array.isArray(invoices) ? invoices : [invoices]).filter(Boolean);
+  if (!list.length || !companyId) return invoices;
+
+  const collected = list.map((invoice) => collectSalesOrderRefs(invoice));
+  const allIds = new Set();
+  const allNumbers = new Set();
+  collected.forEach(({ ids, numbers }) => {
+    ids.forEach((id) => allIds.add(id));
+    numbers.forEach((number) => allNumbers.add(number));
+  });
+
+  if (allNumbers.size) {
+    const orders = await prisma.order.findMany({
+      where: { companyId, orderNumber: { in: [...allNumbers] } },
+      select: { id: true, orderNumber: true },
+    });
+    for (const order of orders) {
+      allIds.add(order.id);
+      collected.forEach((refs) => {
+        if (refs.numbers.has(order.orderNumber)) refs.ids.add(order.id);
+      });
+    }
+  }
+
+  const keys = [...new Set([...allIds, ...allNumbers])];
+  const byReference = new Map();
+  if (keys.length) {
+    const cards = await prisma.manufacturingWorkOrder.findMany({
+      where: {
+        companyId,
+        status: { not: 'Cancelled' },
+        productionOrder: {
+          companyId,
+          salesOrderReference: { in: keys },
+          status: { not: 'Cancelled' },
+        },
+      },
+      select: {
+        workOrderNumber: true,
+        productionOrder: { select: { salesOrderReference: true } },
+      },
+      orderBy: { createdAt: 'asc' },
+    });
+    for (const card of cards) {
+      const reference = card.productionOrder?.salesOrderReference;
+      const number = String(card.workOrderNumber || '').trim();
+      if (!reference || !number) continue;
+      const numbers = byReference.get(reference) || [];
+      if (!numbers.includes(number)) numbers.push(number);
+      byReference.set(reference, numbers);
+    }
+  }
+
+  list.forEach((invoice, index) => {
+    const refs = collected[index];
+    const numbers = [];
+    for (const key of new Set([...refs.ids, ...refs.numbers])) {
+      for (const number of byReference.get(key) || []) {
+        if (!numbers.includes(number)) numbers.push(number);
+      }
+    }
+    invoice.jobCardNumber = numbers.join(', ');
+  });
+  return invoices;
+}
+
 
 const createInvoiceFromOrder = async (req, res) => {
   try {
@@ -106,6 +204,7 @@ const createInvoiceFromOrder = async (req, res) => {
       customerId: postedInvoice.customerId
     });
 
+    await attachJobCardNumbers(companyId, postedInvoice);
     res.status(201).json({
       success: true,
       message: 'Sales invoice created successfully',
@@ -183,6 +282,7 @@ const createInvoiceFromDelivery = async (req, res) => {
       customerId: postedInvoice.customerId
     });
 
+    await attachJobCardNumbers(companyId, postedInvoice);
     res.status(201).json({
       success: true,
       message: 'Sales invoice created from delivery successfully',
@@ -461,6 +561,7 @@ const createMultiSourceInvoice = async (req, res) => {
       customerId: postedInvoice.customerId,
     });
 
+    await attachJobCardNumbers(companyId, postedInvoice);
     res.status(201).json({
       success: true,
       message: 'Sales Invoice created and posted successfully',
@@ -624,6 +725,8 @@ const getSalesInvoices = async (req, res) => {
       SalesInvoice.getStats(companyId)
     ]);
 
+    await attachJobCardNumbers(companyId, invoices);
+
     res.status(200).json({
       success: true,
       count: invoices.length,
@@ -715,6 +818,8 @@ const getSalesInvoiceById = async (req, res) => {
       });
     }
 
+    await attachJobCardNumbers(companyId, invoice);
+
     res.status(200).json({
       success: true,
       data: invoice
@@ -777,6 +882,8 @@ const getSalesInvoiceByNumber = async (req, res) => {
         message: 'Invoice not found'
       });
     }
+
+    await attachJobCardNumbers(companyId, invoice);
 
     res.status(200).json({
       success: true,

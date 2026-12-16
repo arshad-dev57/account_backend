@@ -47,6 +47,25 @@ const STOCK_IN_REASONS = {
     requiresSupplier: false,
     requiresBankAccount: false,
   },
+  // Manufacturing — hidden from warehouse Stock In reason dropdown
+  production_receipt: {
+    label: 'Production Receipt',
+    requiresAccounting: true,
+    requiresSupplier: false,
+    requiresBankAccount: false,
+    uiHidden: true,
+    debitRole: 'finished_goods',
+    creditRole: 'wip',
+  },
+  production_issue_return: {
+    label: 'Production Issue Return',
+    requiresAccounting: true,
+    requiresSupplier: false,
+    requiresBankAccount: false,
+    uiHidden: true,
+    debitRole: 'raw_materials',
+    creditRole: 'wip',
+  },
 };
 
 const STOCK_OUT_REASONS = {
@@ -54,18 +73,35 @@ const STOCK_OUT_REASONS = {
   sample_gift: { label: 'Sample / Gift / Promotion' },
   physical_adjustment_out: { label: 'Physical Count Adjustment (-)' },
   internal_use: { label: 'Internal / Office Use' },
+  // Manufacturing — hidden from warehouse Stock Out reason dropdown
+  production_issue: {
+    label: 'Production Issue',
+    uiHidden: true,
+    debitRole: 'wip',
+    creditRole: 'raw_materials',
+  },
+  production_receipt_return: {
+    label: 'Production Receipt Return',
+    uiHidden: true,
+    debitRole: 'wip',
+    creditRole: 'finished_goods',
+  },
 };
 
 function listStockReasons() {
   return {
-    stockIn: Object.entries(STOCK_IN_REASONS).map(([key, meta]) => ({
-      value: key,
-      ...meta,
-    })),
-    stockOut: Object.entries(STOCK_OUT_REASONS).map(([key, meta]) => ({
-      value: key,
-      ...meta,
-    })),
+    stockIn: Object.entries(STOCK_IN_REASONS)
+      .filter(([, meta]) => !meta.uiHidden)
+      .map(([key, meta]) => ({
+        value: key,
+        ...meta,
+      })),
+    stockOut: Object.entries(STOCK_OUT_REASONS)
+      .filter(([, meta]) => !meta.uiHidden)
+      .map(([key, meta]) => ({
+        value: key,
+        ...meta,
+      })),
   };
 }
 
@@ -160,6 +196,68 @@ async function findOrCreateInventoryAccount(tx, companyId, userId) {
     },
   });
   return account;
+}
+
+const INVENTORY_ROLE_SPECS = {
+  inventory: {
+    code: '1200',
+    name: 'Inventory',
+    nameMatchers: ['Inventory', 'Stock'],
+  },
+  raw_materials: {
+    code: '1210',
+    name: 'Raw Materials',
+    nameMatchers: ['Raw Materials', 'Raw Material'],
+  },
+  wip: {
+    code: '1220',
+    name: 'Work in Progress',
+    nameMatchers: ['Work in Progress', 'Work-in-Progress', 'WIP'],
+  },
+  finished_goods: {
+    code: '1230',
+    name: 'Finished Goods',
+    nameMatchers: ['Finished Goods', 'Finished Good'],
+  },
+};
+
+async function findOrCreateInventoryRoleAccount(tx, companyId, userId, role) {
+  const key = role && INVENTORY_ROLE_SPECS[role] ? role : 'inventory';
+  if (key === 'inventory') return findOrCreateInventoryAccount(tx, companyId, userId);
+
+  const spec = INVENTORY_ROLE_SPECS[key];
+  let account = await tx.chartOfAccount.findFirst({
+    where: { companyId, isActive: true, code: spec.code },
+  });
+  if (account) return account;
+
+  for (const matcher of spec.nameMatchers) {
+    account = await tx.chartOfAccount.findFirst({
+      where: {
+        companyId,
+        isActive: true,
+        name: { equals: matcher, mode: 'insensitive' },
+      },
+    });
+    if (account) return account;
+  }
+
+  // Prefer parent Inventory (1200) when present; otherwise create standalone.
+  return tx.chartOfAccount.create({
+    data: {
+      code: spec.code,
+      name: spec.name,
+      type: 'Asset',
+      parentAccount: 'Current Assets',
+      openingBalance: 0,
+      currentBalance: 0,
+      balanceType: 'Debit',
+      description: `${spec.name} — auto-created for manufacturing stock postings`,
+      isActive: true,
+      createdBy: userId || 'SYSTEM',
+      companyId,
+    },
+  });
 }
 
 async function findOrCreateEquityAccount(tx, companyId, userId, preferCode) {
@@ -312,6 +410,16 @@ async function resolveCreditAccount(tx, reasonKey, ctx) {
       return findOrCreateOtherIncomeAccount(tx, companyId, userId);
     case 'physical_adjustment_in':
       return findOrCreateOtherIncomeAccount(tx, companyId, userId);
+    case 'production_receipt':
+    case 'production_issue_return': {
+      const meta = STOCK_IN_REASONS[reasonKey];
+      return findOrCreateInventoryRoleAccount(
+        tx,
+        companyId,
+        userId,
+        meta?.creditRole || 'wip'
+      );
+    }
     default:
       return null;
   }
@@ -351,6 +459,16 @@ async function resolveDebitAccountForStockOut(tx, reasonKey, companyId, userId) 
         'Internal Consumption',
         '5108'
       );
+    case 'production_issue':
+    case 'production_receipt_return': {
+      const meta = STOCK_OUT_REASONS[reasonKey];
+      return findOrCreateInventoryRoleAccount(
+        tx,
+        companyId,
+        userId,
+        meta?.debitRole || 'wip'
+      );
+    }
     default:
       return findOrCreateExpenseAccount(
         tx,
@@ -360,6 +478,14 @@ async function resolveDebitAccountForStockOut(tx, reasonKey, companyId, userId) 
         '5100'
       );
   }
+}
+
+async function resolveCreditAccountForStockOut(tx, reasonKey, companyId, userId) {
+  const meta = STOCK_OUT_REASONS[reasonKey];
+  if (meta?.creditRole) {
+    return findOrCreateInventoryRoleAccount(tx, companyId, userId, meta.creditRole);
+  }
+  return findOrCreateInventoryAccount(tx, companyId, userId);
 }
 
 async function createStockJournalEntry(tx, {
@@ -376,7 +502,14 @@ async function createStockJournalEntry(tx, {
   if (amt <= 0) return null;
 
   const fiscalYearId = await resolveFiscalYearId(userId, postingDate || new Date());
-  const entryNumber = `JE-SM-${Date.now()}-${Math.floor(Math.random() * 10000)}`;
+  const year = (postingDate ? new Date(postingDate) : new Date()).getFullYear();
+  const count = await tx.journalEntry.count({
+    where: {
+      companyId,
+      entryNumber: { startsWith: `JE-${year}-` },
+    },
+  });
+  const entryNumber = `JE-${year}-${String(count + 1).padStart(4, '0')}`;
 
   const journalEntry = await tx.journalEntry.create({
     data: {
@@ -439,7 +572,12 @@ async function postStockInAccounting(tx, params) {
   const amount = (Number(quantity) || 0) * (Number(unitCost) || 0);
   if (amount <= 0) return null;
 
-  const inventoryAccount = await findOrCreateInventoryAccount(tx, companyId, userId);
+  const debitAccount = await findOrCreateInventoryRoleAccount(
+    tx,
+    companyId,
+    userId,
+    meta.debitRole || 'inventory'
+  );
   const creditAccount = await resolveCreditAccount(tx, reasonKey, {
     companyId,
     userId,
@@ -449,16 +587,16 @@ async function postStockInAccounting(tx, params) {
 
   if (!creditAccount) return null;
 
-  const jeRef = reference?.trim()
-    ? `${reference.trim()} | SM:${movementId}`
-    : `SM:${movementId}`;
+  // Prefer business reference (WO / invoice). Keep movement id in description only.
+  const jeRef = reference?.trim() || null;
+  const moveTag = movementId ? ` [SM:${String(movementId).slice(0, 8)}]` : '';
 
   return createStockJournalEntry(tx, {
     companyId,
     userId,
-    description: `Stock In (${meta.label}) — ${productName} × ${quantity} @ ${unitCost}`,
+    description: `Stock In (${meta.label}) — ${productName} × ${quantity} @ ${unitCost}${moveTag}`,
     reference: jeRef,
-    debitAccount: inventoryAccount,
+    debitAccount,
     creditAccount,
     amount,
   });
@@ -483,25 +621,29 @@ async function postStockOutAccounting(tx, params) {
   const amount = (Number(quantity) || 0) * (Number(unitCost) || 0);
   if (amount <= 0) return null;
 
-  const inventoryAccount = await findOrCreateInventoryAccount(tx, companyId, userId);
   const debitAccount = await resolveDebitAccountForStockOut(
     tx,
     reasonKey,
     companyId,
     userId
   );
+  const creditAccount = await resolveCreditAccountForStockOut(
+    tx,
+    reasonKey,
+    companyId,
+    userId
+  );
 
-  const jeRef = reference?.trim()
-    ? `${reference.trim()} | SM:${movementId}`
-    : `SM:${movementId}`;
+  const jeRef = reference?.trim() || null;
+  const moveTag = movementId ? ` [SM:${String(movementId).slice(0, 8)}]` : '';
 
   return createStockJournalEntry(tx, {
     companyId,
     userId,
-    description: `Stock Out (${meta.label}) — ${productName} × ${quantity} @ ${unitCost}`,
+    description: `Stock Out (${meta.label}) — ${productName} × ${quantity} @ ${unitCost}${moveTag}`,
     reference: jeRef,
     debitAccount,
-    creditAccount: inventoryAccount,
+    creditAccount,
     amount,
   });
 }
@@ -586,6 +728,7 @@ module.exports = {
   createStockJournalEntry,
   createStockCreditPayableBill,
   findOrCreateInventoryAccount,
+  findOrCreateInventoryRoleAccount,
   preferInventoryAccount,
   scoreInventoryCandidate,
   findOrCreateEquityAccount,

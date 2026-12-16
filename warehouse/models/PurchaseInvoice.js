@@ -398,6 +398,73 @@ function collectPurchaseOrderIdsFromGrn(grn) {
   return [...ids];
 }
 
+function splitDocumentNumbers(value) {
+  return String(value || '')
+    .split(/[,;\n]+/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+}
+
+function joinDocumentNumbers(values) {
+  const seen = new Set();
+  const numbers = [];
+  for (const value of values) {
+    for (const number of splitDocumentNumbers(value)) {
+      const key = number.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      numbers.push(number);
+    }
+  }
+  return numbers.join(', ');
+}
+
+/** Every PO number linked through the selected POs and GRNs. */
+function collectPurchaseOrderNumbers(grns = [], pos = []) {
+  const values = pos.map((po) => po.orderNumber);
+  for (const grn of grns) {
+    values.push(
+      grn.purchaseOrder?.orderNumber,
+      grn.purchaseOrderNumbers,
+      grn.purchaseOrderNumber
+    );
+    for (const link of grn.purchaseOrders || []) {
+      values.push(link.purchaseOrderNumber, link.purchaseOrder?.orderNumber);
+    }
+    for (const item of grn.items || []) values.push(item.purchaseOrderNumber);
+  }
+  return joinDocumentNumbers(values);
+}
+
+function collectGrnNumbers(grns = []) {
+  return joinDocumentNumbers(grns.map((grn) => grn.grnNumber));
+}
+
+/** PO source rows for an invoice, including POs that only arrived via a GRN. */
+function purchaseOrderSourceRows(grns = [], pos = []) {
+  const rows = [];
+  const seen = new Set();
+  const add = (purchaseOrderId, sourceNumber) => {
+    const number = splitDocumentNumbers(sourceNumber)[0];
+    if (!purchaseOrderId || !number || seen.has(purchaseOrderId)) return;
+    seen.add(purchaseOrderId);
+    rows.push({
+      sourceType: 'PO',
+      purchaseOrderId,
+      sourceNumber: number,
+    });
+  };
+  for (const po of pos) add(po.id, po.orderNumber);
+  for (const grn of grns) {
+    add(grn.purchaseOrderId, grn.purchaseOrder?.orderNumber || grn.purchaseOrderNumber);
+    for (const link of grn.purchaseOrders || []) {
+      add(link.purchaseOrderId, link.purchaseOrderNumber || link.purchaseOrder?.orderNumber);
+    }
+    for (const item of grn.items || []) add(item.purchaseOrderId, item.purchaseOrderNumber);
+  }
+  return rows;
+}
+
 async function loadPoInvoicingMaps(tx, poId, companyId, excludeInvoiceId = null) {
   const [received, invoiced, returned] = await Promise.all([
     getReceivedQtyByPoItemId(tx, poId, companyId),
@@ -872,6 +939,7 @@ class PurchaseInvoiceModel {
           purchaseOrder: {
             include: { supplier: true }
           },
+          purchaseOrders: true,
           supplier: true
         }
       });
@@ -925,6 +993,8 @@ class PurchaseInvoiceModel {
                 purchaseOrderItem: true,
               },
             },
+            purchaseOrder: { include: { supplier: true } },
+            purchaseOrders: true,
           },
         })
         : [grn];
@@ -1002,7 +1072,7 @@ class PurchaseInvoiceModel {
           supplierPhone: supplier?.phone || grn.supplier?.phone || null,
           supplierInvoiceNo: data.supplierInvoiceNo || null,
           purchaseOrderId: grn.purchaseOrderId,
-          purchaseOrderNumber: grn.purchaseOrder?.orderNumber || grn.purchaseOrderNumber || null,
+          purchaseOrderNumber: collectPurchaseOrderNumbers(grnsForSource) || null,
           goodsReceivingId: grn.id,
           grnNumber: linkedGrnNumbers,
           sourceSummary: linkedGrnNumbers,
@@ -1032,12 +1102,15 @@ class PurchaseInvoiceModel {
           ...fxPersistSlice(fx),
           items: { create: invoiceItems },
           sources: {
-            create: grnsForSource.map((g) => ({
-              sourceType: 'GRN',
-              goodsReceivingId: g.id,
-              purchaseOrderId: g.purchaseOrderId,
-              sourceNumber: g.grnNumber,
-            })),
+            create: [
+              ...grnsForSource.map((g) => ({
+                sourceType: 'GRN',
+                goodsReceivingId: g.id,
+                purchaseOrderId: g.purchaseOrderId,
+                sourceNumber: g.grnNumber,
+              })),
+              ...purchaseOrderSourceRows(grnsForSource),
+            ],
           },
         },
         include: {
@@ -1088,6 +1161,7 @@ class PurchaseInvoiceModel {
           include: {
             items: { include: { product: true, purchaseOrderItem: true } },
             purchaseOrder: { include: { supplier: true } },
+            purchaseOrders: true,
             supplier: true,
           },
         })
@@ -1131,6 +1205,7 @@ class PurchaseInvoiceModel {
           include: {
             items: { include: { product: true, purchaseOrderItem: true } },
             purchaseOrder: { include: { supplier: true } },
+            purchaseOrders: true,
             supplier: true,
           },
         });
@@ -1339,10 +1414,9 @@ class PurchaseInvoiceModel {
           supplierPhone: supplier?.phone || null,
           supplierInvoiceNo: data.supplierInvoiceNo || null,
           purchaseOrderId: pos[0]?.id || linkedGrns[0]?.purchaseOrderId || null,
-          purchaseOrderNumber:
-            pos[0]?.orderNumber || linkedGrns[0]?.purchaseOrderNumber || null,
+          purchaseOrderNumber: collectPurchaseOrderNumbers(linkedGrns, pos) || null,
           goodsReceivingId: linkedGrns[0]?.id || null,
-          grnNumber: linkedGrns[0]?.grnNumber || null,
+          grnNumber: collectGrnNumbers(linkedGrns) || null,
           sourceSummary,
           invoiceDate: new Date(data.invoiceDate || Date.now()),
           dueDate: new Date(data.dueDate || Date.now() + 30 * 24 * 60 * 60 * 1000),
@@ -1377,11 +1451,7 @@ class PurchaseInvoiceModel {
                 purchaseOrderId: g.purchaseOrderId,
                 sourceNumber: g.grnNumber,
               })),
-              ...pos.map((p) => ({
-                sourceType: 'PO',
-                purchaseOrderId: p.id,
-                sourceNumber: p.orderNumber,
-              })),
+              ...purchaseOrderSourceRows(linkedGrns, pos),
             ],
           },
         },
@@ -1557,7 +1627,7 @@ class PurchaseInvoiceModel {
           purchaseOrderId: purchaseOrder.id,
           purchaseOrderNumber: purchaseOrder.orderNumber,
           goodsReceivingId: primaryGrn?.id || null,
-          grnNumber: primaryGrn?.grnNumber || null,
+          grnNumber: collectGrnNumbers(relatedGrns) || null,
           sourceSummary: [
             purchaseOrder.orderNumber,
             ...relatedGrns.map((g) => g.grnNumber),

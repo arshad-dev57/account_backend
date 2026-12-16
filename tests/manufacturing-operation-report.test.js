@@ -201,6 +201,28 @@ function casePostedInventoryHidesFurtherReceipt() {
   assert.strictEqual(fgReceiptCap({ plannedQuantity: 10, producedQuantity: 10, inventoryPosted: true }), 0);
 }
 
+function caseFractionalStockQtyPreserved() {
+  const { stockQty, materialsIssueComplete } = require('../utils/manufacturingWorkflow');
+  assert.strictEqual(stockQty(2.5), 2.5);
+  assert.strictEqual(stockQty(0.4), 0.4);
+  assert.strictEqual(stockQty(0.0000004), 0);
+  assert.strictEqual(stockQty(-2.5), 2.5);
+  assert.strictEqual(
+    materialsIssueComplete([
+      { requiredQuantity: 2.5, materialIssues: [{ issuedQuantity: 2.5 }] },
+      { requiredQuantity: 0.4, materialIssues: [{ issuedQuantity: 0.4 }] }
+    ]),
+    true
+  );
+  assert.strictEqual(
+    materialsIssueComplete([
+      { requiredQuantity: 2.5, materialIssues: [{ issuedQuantity: 2.5 }] },
+      { requiredQuantity: 0.4, materialIssues: [] }
+    ]),
+    false
+  );
+}
+
 caseScrapRejectedSingleOp();
 caseMultiOpDoesNotDoubleCount();
 caseGoodOnly();
@@ -212,4 +234,5 @@ caseFullShopFloorCompletesOrder();
 casePartialShopFloorDoesNotAutoComplete();
 caseUnissuedMaterialsDoNotBlockShopFloorCompletion();
 casePostedInventoryHidesFurtherReceipt();
+caseFractionalStockQtyPreserved();
 console.log('manufacturing-operation-report tests passed');

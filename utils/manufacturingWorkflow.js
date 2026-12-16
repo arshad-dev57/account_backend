@@ -5,6 +5,10 @@ const {
   reserveLocationStock,
   releaseLocationReservation
 } = require('../warehouse/services/locationService');
+const {
+  postStockInAccounting,
+  postStockOutAccounting
+} = require('../warehouse/services/stockAccountingService');
 const { toNum, emptyToNull } = require('./manufacturingAccess');
 
 const ORDER_TRANSITIONS = {
@@ -14,8 +18,8 @@ const ORDER_TRANSITIONS = {
   'In Progress': ['Paused', 'Completed', 'Partially Completed', 'Cancelled', 'Closed Short'],
   Paused: ['In Progress', 'Cancelled', 'Completed', 'Partially Completed', 'Closed Short'],
   'Partially Completed': ['Partially Completed', 'Completed', 'Closed Short', 'Cancelled'],
-  Completed: ['Closed'],
-  'Closed Short': [],
+  Completed: ['Closed', 'Cancelled'],
+  'Closed Short': ['Cancelled'],
   Closed: [],
   Cancelled: []
 };
@@ -43,10 +47,11 @@ function resolveMaterialWarehouseId(order, reservation) {
     || null;
 }
 
+/** Normalize stock qty — keep fractional manufacturing units (kg, L, m). */
 function stockQty(value) {
   const n = Number(value);
   if (!Number.isFinite(n) || n === 0) return 0;
-  return Math.round(Math.abs(n));
+  return Math.round(Math.abs(n) * 1e6) / 1e6;
 }
 
 function accountedOutput(row) {
@@ -189,7 +194,7 @@ async function recordHistory(tx, { entityType, entityId, fromStatus, toStatus, r
   });
 }
 
-async function releaseRemainingReservations(tx, order, companyId) {
+async function releaseRemainingReservations(tx, order, companyId, { cancelled } = {}) {
   for (const reservation of order.materialReservations || []) {
     const leftover = Number(reservation.reservedQuantity || 0);
     if (leftover > 0 && reservation.locationId) {
@@ -202,7 +207,10 @@ async function releaseRemainingReservations(tx, order, companyId) {
     }
     await tx.manufacturingMaterialReservation.update({
       where: { id: reservation.id },
-      data: { reservedQuantity: 0, status: 'Completed' }
+      data: {
+        reservedQuantity: 0,
+        status: cancelled ? 'Cancelled' : 'Completed'
+      }
     });
   }
 }
@@ -212,12 +220,29 @@ async function companySettings(tx, companyId) {
   return row?.settings || {};
 }
 
-async function postStockOut(tx, { companyId, productId, locationId, qty, productName, allowNegative, reservedQty }) {
+async function postStockOut(tx, {
+  companyId,
+  productId,
+  locationId,
+  qty,
+  productName,
+  allowNegative,
+  reservedQty,
+  createdBy,
+  reference,
+  reason,
+  notes,
+  unitCost,
+  movementDate,
+  skipMovement,
+  skipAccounting,
+  accountingReasonKey
+}) {
   const amount = stockQty(qty);
   if (!amount || !locationId || !productId) return null;
   const reservedOut = reservedQty == null ? amount : Math.min(amount, stockQty(reservedQty));
   try {
-    return await adjustLocationStock(tx, {
+    const adj = await adjustLocationStock(tx, {
       companyId,
       productId,
       locationId,
@@ -227,17 +252,75 @@ async function postStockOut(tx, { companyId, productId, locationId, qty, product
       productName,
       allowNegative: Boolean(allowNegative)
     });
+    // Stock Ledger reads stock_movements — qty-only adjust is not enough for reporting.
+    // Callers that already write a richer movement (e.g. textile winding) pass skipMovement.
+    const cost = unitCost != null && Number.isFinite(Number(unitCost)) ? Number(unitCost) : null;
+    let movement = null;
+    if (!skipMovement) {
+      movement = await tx.stockMovement.create({
+        data: {
+          productId,
+          productName: productName || 'Item',
+          type: 'stock_out',
+          movementType: 'PRODUCTION_CONSUMPTION',
+          quantity: amount,
+          baseQuantity: amount,
+          enteredQuantity: amount,
+          conversionFactor: 1,
+          previousStock: adj.previousLocationStock,
+          newStock: adj.newLocationStock,
+          unitCost: cost,
+          totalValue: cost != null ? cost * amount : null,
+          reason: reason || 'Production Issue',
+          reference: reference || null,
+          status: 'Completed',
+          notes: notes || null,
+          createdBy: createdBy || 'SYSTEM',
+          companyId,
+          locationId,
+          movementDate: movementDate ? new Date(movementDate) : new Date()
+        }
+      });
+    }
+    if (!skipAccounting && movement && cost != null && cost > 0) {
+      await postStockOutAccounting(tx, {
+        reasonKey: accountingReasonKey || 'production_issue',
+        companyId,
+        userId: createdBy || 'SYSTEM',
+        productName: productName || 'Item',
+        quantity: amount,
+        unitCost: cost,
+        reference: reference || null,
+        movementId: movement.id
+      });
+    }
+    return { ...adj, quantity: amount, movementId: movement?.id || null };
   } catch (error) {
     error.status = error.statusCode || error.status || 400;
     throw error;
   }
 }
 
-async function postStockIn(tx, { companyId, productId, locationId, qty, productName }) {
+async function postStockIn(tx, {
+  companyId,
+  productId,
+  locationId,
+  qty,
+  productName,
+  createdBy,
+  reference,
+  reason,
+  notes,
+  unitCost,
+  movementDate,
+  skipMovement,
+  skipAccounting,
+  accountingReasonKey
+}) {
   const amount = stockQty(qty);
   if (!amount || !locationId || !productId) return null;
   try {
-    return await adjustLocationStock(tx, {
+    const adj = await adjustLocationStock(tx, {
       companyId,
       productId,
       locationId,
@@ -245,10 +328,136 @@ async function postStockIn(tx, { companyId, productId, locationId, qty, productN
       reservedDelta: 0,
       productName
     });
+    // Finished goods / by-product receipt must appear on Stock Ledger.
+    const cost = unitCost != null && Number.isFinite(Number(unitCost)) ? Number(unitCost) : null;
+    let movement = null;
+    if (!skipMovement) {
+      movement = await tx.stockMovement.create({
+        data: {
+          productId,
+          productName: productName || 'Item',
+          type: 'stock_in',
+          movementType: 'PRODUCTION_RECEIPT',
+          quantity: amount,
+          baseQuantity: amount,
+          enteredQuantity: amount,
+          conversionFactor: 1,
+          previousStock: adj.previousLocationStock,
+          newStock: adj.newLocationStock,
+          unitCost: cost,
+          totalValue: cost != null ? cost * amount : null,
+          reason: reason || 'Production Receipt',
+          reference: reference || null,
+          status: 'Completed',
+          notes: notes || null,
+          createdBy: createdBy || 'SYSTEM',
+          companyId,
+          locationId,
+          movementDate: movementDate ? new Date(movementDate) : new Date()
+        }
+      });
+    }
+    if (!skipAccounting && movement && cost != null && cost > 0) {
+      await postStockInAccounting(tx, {
+        reasonKey: accountingReasonKey || 'production_receipt',
+        companyId,
+        userId: createdBy || 'SYSTEM',
+        productName: productName || 'Item',
+        quantity: amount,
+        unitCost: cost,
+        reference: reference || null,
+        movementId: movement.id
+      });
+    }
+    return { ...adj, quantity: amount, movementId: movement?.id || null };
   } catch (error) {
     error.status = error.statusCode || error.status || 400;
     throw error;
   }
+}
+
+/**
+ * Return previously issued components to source warehouses and mark issues Returned.
+ */
+async function reverseIssuedMaterials(tx, order, { companyId, userId, reason } = {}) {
+  const issues = (order.materialIssues || []).filter(
+    (iss) =>
+      iss.inventoryPosted &&
+      !['Returned', 'Cancelled'].includes(String(iss.status || '')) &&
+      Number(iss.issuedQuantity || 0) > 0 &&
+      iss.fromLocationId &&
+      iss.componentId
+  );
+  for (const iss of issues) {
+    const unitCost =
+      iss.component?.costPrice != null && Number.isFinite(Number(iss.component.costPrice))
+        ? Number(iss.component.costPrice)
+        : undefined;
+    await postStockIn(tx, {
+      companyId,
+      productId: iss.componentId,
+      locationId: iss.fromLocationId,
+      qty: iss.issuedQuantity,
+      productName: iss.componentName,
+      createdBy: userId,
+      reference: order.orderNumber || order.id,
+      reason: reason || 'Cancel Production Issue',
+      notes: `Reversal of material issue ${iss.issueNumber || iss.id}`,
+      unitCost,
+      accountingReasonKey: 'production_issue_return'
+    });
+    await tx.manufacturingMaterialIssue.update({
+      where: { id: iss.id },
+      data: {
+        status: 'Returned',
+        inventoryPosted: false,
+        updatedBy: userId || undefined
+      }
+    });
+  }
+  return issues.length;
+}
+
+/**
+ * Reverse finished-goods receipt posted against a Work Order.
+ */
+async function reverseFinishedGoodsReceipt(tx, order, { companyId, userId } = {}) {
+  const qty = Number(order.producedQuantity || 0);
+  if (!order.inventoryPosted || qty <= 0) return 0;
+  const locationId = order.finishedGoodsWarehouseId || order.locationId;
+  if (!locationId || !order.productId) return 0;
+  const unitCost =
+    order.product?.costPrice != null && Number.isFinite(Number(order.product.costPrice))
+      ? Number(order.product.costPrice)
+      : undefined;
+  await postStockOut(tx, {
+    companyId,
+    productId: order.productId,
+    locationId,
+    qty,
+    productName: order.productName || order.product?.name,
+    allowNegative: true,
+    createdBy: userId,
+    reference: order.orderNumber || order.id,
+    reason: 'Cancel Production Receipt',
+    notes: `Reversal of FG receipt for ${order.orderNumber || order.id}`,
+    unitCost,
+    accountingReasonKey: 'production_receipt_return'
+  });
+  return qty;
+}
+
+async function cancelChildJobCards(tx, order, userId) {
+  await tx.manufacturingWorkOrder.updateMany({
+    where: {
+      productionOrderId: order.id,
+      status: { not: 'Cancelled' }
+    },
+    data: {
+      status: 'Cancelled',
+      updatedBy: userId || undefined
+    }
+  });
 }
 
 async function reserveComponent(tx, { companyId, productId, locationId, qty }) {
@@ -398,6 +607,9 @@ module.exports = {
   companySettings,
   postStockOut,
   postStockIn,
+  reverseIssuedMaterials,
+  reverseFinishedGoodsReceipt,
+  cancelChildJobCards,
   reserveComponent,
   releaseComponent,
   releaseRemainingReservations,
