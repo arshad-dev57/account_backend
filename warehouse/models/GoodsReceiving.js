@@ -1,10 +1,10 @@
 // warehouse/models/GoodsReceiving.js - COMPLETE CORRECTED
 
 const prisma = require('../../prisma/client');
-const {
-  resolveLocationId,
-  adjustLocationStock,
-} = require('../services/locationService');
+const { resolveLocationId } = require('../services/locationService');
+const { postStockMovement } = require('../services/stockPostingService');
+const { grnReceiptUnitCost } = require('../services/grnReceiptCost');
+const { roundTo } = require('../services/inventoryMath');
 const {
   snapshotFromDocument,
   buildCurrencyPersistFields,
@@ -140,43 +140,30 @@ async function applyGRNInventory(tx, { goodsReceiving, userId, companyId }) {
         userId
       );
 
-      const qty = Math.round(Number(item.receivingQuantity) || 0);
+      const qty = roundTo(item.receivingQuantity);
       if (qty > 0) {
-        const adj = await adjustLocationStock(tx, {
-          companyId,
+        const unitCost = grnReceiptUnitCost(goodsReceiving, item);
+        if (unitCost == null) {
+          throw Object.assign(new Error(`Missing receipt cost for "${item.productName}".`), { statusCode: 400 });
+        }
+        await postStockMovement(tx, {
           productId: item.productId,
-          locationId,
-          delta: qty,
           productName: item.productName,
-        });
-
-        await tx.stockMovement.create({
-          data: {
-            productId: item.productId,
-            productName: item.productName,
-            type: 'Goods Receiving',
-            quantity: qty,
-            previousStock: adj.previousLocationStock,
-            newStock: adj.newLocationStock,
-            reason: `GRN #${goodsReceiving.grnNumber} confirmed - PO #${
-              goodsReceiving.purchaseOrderNumber ||
-              goodsReceiving.purchaseOrder?.orderNumber ||
-              ''
-            }`,
-            reference: goodsReceiving.grnNumber,
-            status: 'Completed',
-            createdBy: userId,
-            companyId,
-            locationId,
-            supplierId:
-              goodsReceiving.supplierId ||
-              goodsReceiving.purchaseOrder?.supplierId ||
-              null,
-            supplierName:
-              goodsReceiving.supplierName ||
-              goodsReceiving.purchaseOrder?.supplierName ||
-              null,
-          },
+          type: 'Goods Receiving',
+          movementType: 'PURCHASE_RECEIPT',
+          movementDate: goodsReceiving.receivingDate,
+          delta: qty,
+          unitCost,
+          fifo: { kind: 'receipt', unitCost },
+          idempotencyKey: `grn:${goodsReceiving.id}:${item.id}`,
+          uom: product.stockUnitName,
+          reason: `GRN #${goodsReceiving.grnNumber} confirmed - PO #${item.purchaseOrderNumber || goodsReceiving.purchaseOrderNumber || ''}`,
+          reference: goodsReceiving.grnNumber,
+          createdBy: userId,
+          companyId,
+          locationId,
+          supplierId: goodsReceiving.supplierId || goodsReceiving.purchaseOrder?.supplierId || null,
+          supplierName: goodsReceiving.supplierName || goodsReceiving.purchaseOrder?.supplierName || null,
         });
       }
     }
@@ -491,15 +478,15 @@ class GoodsReceivingModel {
   // ============================================================
   // CONFIRM GOODS RECEIVING
   // ============================================================
-  static async confirmReceiving(id, userId, companyId) {  // ✅ Added companyId
-    return await prisma.$transaction(async (tx) => {
+  static async confirmReceiving(id, userId, companyId, existingTx) {
+    const run = async (tx) => {
       const goodsReceiving = await tx.goodsReceiving.findUnique({
         where: { id },
         include: {
           items: {
             include: {
               product: true,
-              purchaseOrderItem: true
+              purchaseOrderItem: { include: { purchaseOrder: true } }
             }
           },
           purchaseOrder: {
@@ -527,6 +514,14 @@ class GoodsReceivingModel {
         throw new Error('Goods receiving already confirmed');
       }
 
+      const claim = await tx.goodsReceiving.updateMany({
+        where: { id, confirmedAt: null, isDeleted: false, status: { not: 'Cancelled' } },
+        data: { confirmedAt: new Date() },
+      });
+      if (claim.count !== 1) {
+        throw Object.assign(new Error('Goods receiving is already confirmed or cancelled.'), { statusCode: 409 });
+      }
+
       const updatedGRN = await applyGRNInventory(tx, {
         goodsReceiving,
         userId,
@@ -534,7 +529,8 @@ class GoodsReceivingModel {
       });
 
       return withGRNTotals(updatedGRN);
-    }, { maxWait: 30_000, timeout: 120_000 });
+    };
+    return existingTx ? run(existingTx) : prisma.$transaction(run, { maxWait: 30_000, timeout: 120_000 });
   }
 
   // ============================================================

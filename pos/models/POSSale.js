@@ -2,6 +2,8 @@
 const prisma = require('../../prisma/client');
 const { randomUUID } = require('crypto');
 const { getOrCreateCashAccount } = require('../../utils/cashAccountHelper');
+const { recordStockMovement, restoreFifoIssues } = require('../../warehouse/services/stockPostingService');
+const { getFifoCutover } = require('../../warehouse/services/fifoPostingService');
 const BalanceCalculator = require('../../utils/balanceCalculator');
 const {
 
@@ -122,7 +124,7 @@ async function resolveDebitAccountForPayment(tx, companyId, userId, paymentMetho
 
 class POSSaleModel {
 
-  static async completeSale(data) {
+  static async completeSale(data, existingTx) {
     const {
       id, shiftId, terminalId, customerId, customerName, customerEmail, customerPhone,
       items, payments, discountTotal = 0, taxTotal = 0, notes,
@@ -138,7 +140,7 @@ class POSSaleModel {
     const linkedRestaurantOrderId = restaurantOrderId || orderId || null;
 
     if (id) {
-      const existing = await prisma.pOSSale.findFirst({
+      const existing = await (existingTx || prisma).pOSSale.findFirst({
         where: { id, companyId },
         include: { items: true, payments: true },
       });
@@ -147,7 +149,7 @@ class POSSaleModel {
       }
     }
 
-    const taxProfile = await prisma.companyTaxProfile.findUnique({ where: { companyId } }).catch(() => null);
+    const taxProfile = await (existingTx || prisma).companyTaxProfile.findUnique({ where: { companyId } }).catch(() => null);
     const taxOn = Boolean(taxProfile?.taxEnabled);
 
     let subtotal = 0;
@@ -214,7 +216,12 @@ class POSSaleModel {
 
     const invoiceNumber = generatePOSInvoiceNumber();
 
-    return await prisma.$transaction(async (tx) => {
+    const run = async (tx) => {
+      const cutover = await getFifoCutover(tx, companyId, { lock: true });
+      if (cutover && id) {
+        const existing = await tx.pOSSale.findFirst({ where: { id, companyId }, include: { items: true, payments: true } });
+        if (existing) return { sale: existing, journalEntry: null, duplicate: true };
+      }
       const locationId = await resolveSaleLocationId(tx, {
         companyId,
         terminalId,
@@ -246,7 +253,7 @@ class POSSaleModel {
         if (!product) {
           // Mobile menu items stay on the device. Keep the sale (name, qty, price)
           // so other POS devices can fetch it, without touching cloud inventory.
-          if (skipStockChecks || isOffline) {
+          if (!cutover && (skipStockChecks || isOffline)) {
             item.isCustom = true;
             item.productId = null;
             item.productUnitId = null;
@@ -275,12 +282,13 @@ class POSSaleModel {
                 locationId,
                 product,
                 quantity: toNumber(item.quantity, 0),
-                reference: `pos:${id || 'sale'}`,
+                reference: cutover ? invoiceNumber : `pos:${id || 'sale'}`,
                 movementType: 'RESTAURANT_SALE',
                 reason: 'POS direct sale (menu recipe)',
                 userId: createdBy,
               });
             } catch (e) {
+              if (cutover) throw e;
               if (e.statusCode === 400) throw e;
               throw e;
             }
@@ -339,8 +347,10 @@ class POSSaleModel {
           productId: product.id,
           locationId,
           delta: -baseQty,
-          checkAvailable: !skipStockChecks,
-          allowNegative: skipStockChecks,
+          checkAvailable: Boolean(cutover) || !skipStockChecks,
+          allowNegative: !cutover && skipStockChecks,
+          fifoAuthorized: Boolean(cutover),
+          absorbLegacyStock: !cutover,
           productName: product.name,
         });
 
@@ -359,39 +369,35 @@ class POSSaleModel {
           }
         }
 
-        await tx.stockMovement.create({
-          data: {
-            productId: product.id,
-            productName: product.name,
-            type: 'stock_out',
-            movementType: 'SALES_DELIVERY',
-            quantity: salesQty,
-            enteredQuantity: salesQty,
-            baseQuantity: baseQty,
-            conversionFactor: factor,
-            productUnitId: item.productUnitId,
-            uom: item.unitName,
-            previousStock: adj.previousLocationStock,
-            newStock: adj.newLocationStock,
-            unitCost: product.costPrice,
-            totalValue: roundTo(product.costPrice * baseQty, 4),
-            batchNumber: item.batchNumber || batchAllocations[0]?.batchNumber || null,
-            reason: 'POS Sale',
-            customerName: customerName || 'Walk-in',
-            reference: invoiceNumber,
-            notes: `POS Sale — ${invoiceNumber} (${salesQty} ${item.unitName} = ${baseQty} ${uom.stockUnit})${
-              batchAllocations.length
-                ? ` batches=${batchAllocations.map((b) => `${b.batchNumber}:${b.qty}`).join(',')}`
-                : ''
-            }`,
-            createdBy,
-            companyId,
-            locationId: locationId || null,
-          }
-        });
+        await recordStockMovement(tx, {
+          productId: product.id,
+          productName: product.name,
+          type: 'stock_out',
+          movementType: 'SALES_DELIVERY',
+          quantity: salesQty,
+          enteredQuantity: salesQty,
+          delta: -baseQty,
+          fifo: { kind: 'issue' },
+          conversionFactor: factor,
+          productUnitId: item.productUnitId,
+          uom: item.unitName,
+          unitCost: product.costPrice,
+          batchNumber: item.batchNumber || batchAllocations[0]?.batchNumber || null,
+          reason: 'POS Sale',
+          customerName: customerName || 'Walk-in',
+          reference: invoiceNumber,
+          notes: `POS Sale — ${invoiceNumber} (${salesQty} ${item.unitName} = ${baseQty} ${uom.stockUnit})${
+            batchAllocations.length
+              ? ` batches=${batchAllocations.map((b) => `${b.batchNumber}:${b.qty}`).join(',')}`
+              : ''
+          }`,
+          createdBy,
+          companyId,
+          locationId: locationId || null,
+        }, adj, cutover);
 
         // COGS uses cost per stock/base unit × base qty
-        totalCOGS += toNumber(product.averageCost ?? product.costPrice) * baseQty;
+        if (!cutover) totalCOGS += toNumber(product.averageCost ?? product.costPrice) * baseQty;
       }
       totalCOGS = roundTo(totalCOGS, 2);
       const revenueAcc = await findOrCreateSalesRevenueAccount(tx, companyId, createdBy);
@@ -405,8 +411,10 @@ class POSSaleModel {
       }
       jeLines.push({ accountId: revenueAcc.id, accountName: revenueAcc.name, accountCode: revenueAcc.code, debit: 0, credit: grandTotal });
       // COGS entry
-      jeLines.push({ accountId: cogsAcc.id, accountName: cogsAcc.name, accountCode: cogsAcc.code, debit: totalCOGS, credit: 0 });
-      jeLines.push({ accountId: inventoryAcc.id, accountName: inventoryAcc.name, accountCode: inventoryAcc.code, debit: 0, credit: totalCOGS });
+      if (!cutover) {
+        jeLines.push({ accountId: cogsAcc.id, accountName: cogsAcc.name, accountCode: cogsAcc.code, debit: totalCOGS, credit: 0 });
+        jeLines.push({ accountId: inventoryAcc.id, accountName: inventoryAcc.name, accountCode: inventoryAcc.code, debit: 0, credit: totalCOGS });
+      }
 
       const journalEntry = await tx.journalEntry.create({
         data: {
@@ -536,7 +544,8 @@ class POSSaleModel {
       });
 
       return { sale, journalEntry };
-    });
+    };
+    return existingTx ? run(existingTx) : prisma.$transaction(run);
   }
 
   static async holdSale(data) {
@@ -576,10 +585,12 @@ class POSSaleModel {
       include: { items: true }
     });
   }
-  static async processReturn(data) {
+  static async processReturn(data, existingTx) {
     const { originalSaleId, returnItems, refundMethod, reason, approvedBy, companyId, createdBy, shiftId } = data;
 
-    return await prisma.$transaction(async (tx) => {
+    const run = async (tx) => {
+      const cutover = await getFifoCutover(tx, companyId, { lock: true });
+      const returnNumber = generateReturnNumber();
       const originalSale = await tx.pOSSale.findFirst({
         where: { id: originalSaleId, companyId },
         include: { items: true }
@@ -619,7 +630,13 @@ class POSSaleModel {
 
         const product = await tx.product.findFirst({ where: { id: ri.productId, companyId } });
 
-        if (product) {
+        if (product && cutover) {
+          await restoreFifoIssues(tx, {
+            companyId, productId: product.id, originalReference: originalSale.invoiceNumber,
+            originalReason: 'POS Sale', quantity: baseQty, productName: product.name,
+            createdBy, reference: returnNumber, reason: 'POS Return',
+          });
+        } else if (product) {
           const locationId = await resolveSaleLocationId(tx, {
             companyId,
             terminalId: originalSale.terminalId,
@@ -670,7 +687,6 @@ class POSSaleModel {
       }
       totalCOGS = roundTo(totalCOGS, 2);
 
-      const returnNumber = generateReturnNumber();
       const revenueAcc = await findOrCreateSalesRevenueAccount(tx, companyId, createdBy);
       const cogsAcc = await findOrCreateCOGSAccount(tx, companyId, createdBy);
       const inventoryAcc = await findOrCreateInventoryAccount(tx, companyId, createdBy);
@@ -679,8 +695,8 @@ class POSSaleModel {
       const returnJeLines = [
         { accountId: revenueAcc.id, accountName: revenueAcc.name, accountCode: revenueAcc.code, debit: grandTotal, credit: 0 },
         { accountId: refundAcc.id, accountName: refundAcc.name, accountCode: refundAcc.code, debit: 0, credit: grandTotal },
-        { accountId: inventoryAcc.id, accountName: inventoryAcc.name, accountCode: inventoryAcc.code, debit: totalCOGS, credit: 0 },
-        { accountId: cogsAcc.id, accountName: cogsAcc.name, accountCode: cogsAcc.code, debit: 0, credit: totalCOGS },
+        ...(!cutover ? [{ accountId: inventoryAcc.id, accountName: inventoryAcc.name, accountCode: inventoryAcc.code, debit: totalCOGS, credit: 0 },
+        { accountId: cogsAcc.id, accountName: cogsAcc.name, accountCode: cogsAcc.code, debit: 0, credit: totalCOGS }] : []),
       ];
       const journalEntry = await tx.journalEntry.create({
         data: {
@@ -721,10 +737,12 @@ class POSSaleModel {
       });
 
       return { posReturn, journalEntry };
-    });
+    };
+    return existingTx ? run(existingTx) : prisma.$transaction(run);
   }
-  static async voidSale({ saleId, companyId, createdBy, reason }) {
-    return await prisma.$transaction(async (tx) => {
+  static async voidSale({ saleId, companyId, createdBy, reason }, existingTx) {
+    const run = async (tx) => {
+      const cutover = await getFifoCutover(tx, companyId, { lock: true });
       const sale = await tx.pOSSale.findFirst({
         where: { id: saleId, companyId },
         include: { items: true, payments: true }
@@ -752,6 +770,14 @@ class POSSaleModel {
         const baseQty = item.baseQuantity != null
           ? toNumber(item.baseQuantity)
           : roundTo(toNumber(item.quantity) * factor, 6);
+        if (cutover) {
+          await restoreFifoIssues(tx, {
+            companyId, productId: product.id, originalReference: sale.invoiceNumber,
+            originalReason: 'POS Sale', quantity: baseQty, productName: product.name,
+            createdBy, reference: sale.invoiceNumber, reason: 'POS Void',
+          });
+          continue;
+        }
         const adj = await adjustLocationStock(tx, {
           companyId,
           productId: product.id,
@@ -868,7 +894,8 @@ class POSSaleModel {
       });
 
       return { sale: updated, journalEntry };
-    });
+    };
+    return existingTx ? run(existingTx) : prisma.$transaction(run);
   }
 
   static async batchSync(transactions, companyId, createdBy) {

@@ -1,5 +1,6 @@
 // warehouse/models/Delivery.js - FIXED DUPLICATE EMAIL ISSUE
 
+const { postStockMovement } = require('../services/stockPostingService');
 const prisma = require('../../prisma/client');
 const {
   resolveLocationId,
@@ -9,6 +10,7 @@ const {
 const { getIssuedByInvoiceQty } = require('../services/inventoryService');
 const {
   getReservedDeliveredQtyByProduct,
+  getDeliveredQtyByProduct,
   buildRemainingDeliveryLines,
   syncOrderFulfillmentStatus,
 } = require('../services/salesQuantityService');
@@ -562,6 +564,8 @@ class DeliveryModel {
 
       const alreadyMoved = await tx.stockMovement.count({
         where: {
+          companyId,
+          status: 'Completed',
           reference: delivery.deliveryNumber,
           type: 'Delivery',
         },
@@ -621,7 +625,9 @@ class DeliveryModel {
         }
       }
 
-      // Update stock for each item (single stock-out point)
+      // Apply legacy invoice-issued units to delivered quantities only once.
+      const invoiceIssueRemaining = new Map();
+      const priorDeliveries = new Map();
       for (const item of delivery.items) {
         if (item.deliveredQuantity > 0) {
           const product = await tx.product.findUnique({
@@ -635,39 +641,45 @@ class DeliveryModel {
           const itemOrderIdMatch = item.notes ? item.notes.match(/__ORDER_ID__:([a-zA-Z0-9_-]+)/) : null;
           const itemOrderId = itemOrderIdMatch ? itemOrderIdMatch[1] : delivery.salesOrderId;
 
-          const alreadyIssued = await getIssuedByInvoiceQty(tx, {
-            companyId,
-            productId: item.productId,
-            orderId: itemOrderId,
-          });
-          const qtyToIssue = Math.max(0, item.deliveredQuantity - alreadyIssued);
-
-          const adj = await adjustLocationStock(tx, {
-            companyId,
-            productId: item.productId,
-            locationId,
-            delta: -qtyToIssue,
-            reservedDelta: -item.deliveredQuantity,
-            productName: item.productName,
-            checkAvailable: qtyToIssue > 0,
-          });
+          const key = `${itemOrderId}:${item.productId}`;
+          if (!invoiceIssueRemaining.has(key)) {
+            const alreadyIssued = await getIssuedByInvoiceQty(tx, {
+              companyId, productId: item.productId, orderId: itemOrderId,
+            });
+            if (!priorDeliveries.has(itemOrderId)) {
+              priorDeliveries.set(itemOrderId, await getDeliveredQtyByProduct(itemOrderId, { tx }));
+            }
+            const previouslyDelivered = priorDeliveries.get(itemOrderId)[item.productId] || 0;
+            invoiceIssueRemaining.set(key, Math.max(0, alreadyIssued - previouslyDelivered));
+          }
+          const creditedQty = Math.min(item.deliveredQuantity, invoiceIssueRemaining.get(key));
+          const qtyToIssue = item.deliveredQuantity - creditedQty;
+          invoiceIssueRemaining.set(key, invoiceIssueRemaining.get(key) - creditedQty);
 
           if (qtyToIssue > 0) {
-            await tx.stockMovement.create({
-              data: {
-                productId: item.productId,
-                productName: item.productName,
-                type: 'Delivery',
-                quantity: -qtyToIssue,
-                previousStock: adj.previousLocationStock,
-                newStock: adj.newLocationStock,
-                reason: `Delivery #${delivery.deliveryNumber} confirmed`,
-                reference: delivery.deliveryNumber,
-                status: 'Completed',
-                createdBy: userId,
-                companyId,
-                locationId,
-              },
+            await postStockMovement(tx, {
+              productId: item.productId,
+              productName: item.productName,
+              type: 'Delivery',
+              movementType: 'SALES_DELIVERY',
+              fifo: { kind: 'issue' },
+              stockDetails: { salesOrderId: itemOrderId, deliveryItemId: item.id },
+              idempotencyKey: `delivery:${delivery.id}:${item.id}`,
+              delta: -qtyToIssue,
+              uom: product.stockUnitName,
+              stockOptions: { reservedDelta: -item.deliveredQuantity, checkAvailable: true },
+              reason: `Delivery #${delivery.deliveryNumber} confirmed`,
+              reference: delivery.deliveryNumber,
+              createdBy: userId,
+              companyId,
+              locationId,
+            });
+          } else {
+            await adjustLocationStock(tx, {
+              companyId, productId: item.productId, locationId, delta: 0,
+              reservedDelta: -item.deliveredQuantity,
+              productName: item.productName,
+              fifoAuthorized: true,
             });
           }
         }
@@ -675,7 +687,7 @@ class DeliveryModel {
 
       // Update delivery status to Delivered
       const updatedDelivery = await tx.delivery.update({
-        where: { id },
+        where: { id, confirmedAt: null },
         data: {
           deliveryStatus: 'Delivered',
           confirmedBy: userId,
@@ -721,6 +733,56 @@ class DeliveryModel {
 
     if (existingTx) return run(existingTx);
     return prisma.$transaction(run);
+  }
+
+  static async cancelFifoDelivery({ id, companyId, userId, reason, postingDate = new Date() }, existingTx) {
+    const run = async (tx) => {
+      const { getFifoCutover } = require('../services/fifoPostingService');
+      const { fifoError } = require('../services/fifoReplay');
+      const cutover = await getFifoCutover(tx, companyId, { lock: true });
+      const delivery = await tx.delivery.findFirst({ where: { id, companyId, isDeleted: false } });
+      if (!delivery) throw Object.assign(new Error('Delivery not found.'), { statusCode: 404 });
+      if (delivery.deliveryStatus === 'Cancelled') return delivery;
+      if (!cutover || !delivery.confirmedAt || postingDate < delivery.confirmedAt) {
+        throw fifoError('Cancellation requires a confirmed FIFO delivery and a date on or after confirmation.');
+      }
+      if (!reason?.trim()) throw fifoError('Enter a cancellation reason.');
+      const billing = await tx.salesInvoice.count({
+        where: {
+          companyId, isDeleted: false, invoiceStatus: { notIn: ['Draft', 'Cancelled'] },
+          OR: [{ deliveryId: id }, { orderId: delivery.salesOrderId }, { notes: { contains: id } }],
+        },
+      });
+      if (billing) throw fifoError('Resolve posted billing before cancelling the delivery.');
+      const originals = await tx.inventoryFifoPosting.findMany({
+        where: {
+          companyId, movement: { reference: delivery.deliveryNumber, movementType: 'SALES_DELIVERY' },
+          input: { path: ['kind'], equals: 'issue' },
+        },
+        include: { movement: true },
+      });
+      if (!originals.length) throw fifoError('Original delivery issue layers are unavailable.');
+      const orderIds = new Set([delivery.salesOrderId]);
+      for (const original of originals) {
+        const movement = original.movement;
+        if (movement.stockDetails?.salesOrderId) orderIds.add(movement.stockDetails.salesOrderId);
+        await postStockMovement(tx, {
+          productId: movement.productId, productName: movement.productName, locationId: movement.locationId,
+          companyId, createdBy: userId, movementDate: postingDate, delta: original.input.quantity,
+          reference: delivery.deliveryNumber, reason: 'Delivery Cancellation', notes: reason.trim(),
+          type: 'stock_in', movementType: 'SALES_RETURN', reversalOfId: movement.id,
+          fifo: { kind: 'restore', sourceId: original.id },
+          idempotencyKey: `cancel-delivery:${movement.id}`,
+        });
+      }
+      const cancelled = await tx.delivery.update({
+        where: { id, isActive: true },
+        data: { isActive: false, deliveryStatus: 'Cancelled', updatedBy: userId },
+      });
+      for (const orderId of orderIds) await syncOrderFulfillmentStatus(orderId, { tx, userId });
+      return cancelled;
+    };
+    return existingTx ? run(existingTx) : prisma.$transaction(run);
   }
 
   static async findById(id) {

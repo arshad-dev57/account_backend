@@ -821,7 +821,23 @@ const getAvailableOrdersForDelivery = async (req, res) => {
   }
 };
 
+async function cancelFifoDelivery(req, res) {
+  try {
+    const postingDate = req.body?.postingDate ? new Date(req.body.postingDate) : new Date();
+    if (!Number.isFinite(+postingDate) || typeof req.body?.reason !== 'string') {
+      return res.status(400).json({ success: false, message: 'A cancellation reason and valid posting date are required.' });
+    }
+    const data = await Delivery.cancelFifoDelivery({
+      id: req.params.id, companyId: req.user.companyId, userId: req.user.id, reason: req.body.reason, postingDate,
+    });
+    return res.json({ success: true, data });
+  } catch (error) {
+    return res.status(error.statusCode || 500).json({ success: false, message: error.message });
+  }
+}
+
 module.exports = {
+  cancelFifoDelivery,
   createDelivery,
   confirmDelivery,
   getDeliveryById,

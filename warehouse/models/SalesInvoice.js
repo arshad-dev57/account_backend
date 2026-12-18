@@ -1258,11 +1258,10 @@ class SalesInvoiceModel {
           include: { items: { include: { product: true } } },
         });
         if (invoiceWithItems) {
-          await postSalesInvoiceCOGS(tx, {
-            invoice: invoiceWithItems,
-            userId,
-            companyId,
-          });
+          const cutover = await tx.inventoryFifoCutover.findUnique({ where: { companyId } });
+          if (!cutover) {
+            await postSalesInvoiceCOGS(tx, { invoice: invoiceWithItems, userId, companyId });
+          }
           await applySalesInvoiceStockOut(tx, {
             invoice: invoiceWithItems,
             userId,

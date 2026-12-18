@@ -1,7 +1,6 @@
-const {
-  resolveLocationId,
-  adjustLocationStock,
-} = require('./locationService');
+const { resolveLocationId } = require('./locationService');
+const { postStockMovement } = require('./stockPostingService');
+const { salesItemUnitCost } = require('./salesAccountingService');
 
 async function getConfirmedDeliveredQty(tx, { orderId, productId }) {
   if (!orderId || !productId) return 0;
@@ -45,11 +44,12 @@ async function getIssuedByInvoiceQty(tx, { companyId, productId, orderId }) {
       companyId,
       productId,
       reference: { in: refs },
+      status: 'Completed',
       type: { in: ['stock_out', 'Sales Invoice'] },
     },
-    select: { quantity: true },
+    select: { quantity: true, baseQuantity: true },
   });
-  return movements.reduce((sum, row) => sum + Math.abs(Number(row.quantity) || 0), 0);
+  return movements.reduce((sum, row) => sum + Math.abs(Number(row.baseQuantity ?? row.quantity) || 0), 0);
 }
 
 /**
@@ -92,35 +92,23 @@ async function applySalesInvoiceStockOut(tx, { invoice, userId }) {
     const invoicedQty = Number(item.quantity) || 0;
     if (invoicedQty <= 0) continue;
 
-    const qtyToIssue = invoicedQty;
-    if (qtyToIssue <= 0) continue;
-
-    const adj = await adjustLocationStock(tx, {
-      companyId: invoice.companyId,
+    await postStockMovement(tx, {
       productId: item.productId,
-      locationId,
-      delta: -qtyToIssue,
-      reservedDelta: 0,
-      checkAvailable: true,
       productName: item.productName,
-    });
-
-    await tx.stockMovement.create({
-      data: {
-        productId: item.productId,
-        productName: item.productName,
-        type: 'stock_out',
-        quantity: qtyToIssue,
-        previousStock: adj.previousLocationStock,
-        newStock: adj.newLocationStock,
-        reason: `Sales Invoice #${invoice.invoiceNumber}`,
-        reference: invoice.invoiceNumber,
-        status: 'Completed',
-        createdBy: userId || invoice.createdBy || 'SYSTEM',
-        companyId: invoice.companyId,
-        locationId,
-        customerName: invoice.customerName || null,
-      },
+      type: 'stock_out',
+      movementType: 'SALES_INVOICE_ISSUE',
+      fifo: { kind: 'issue' },
+      idempotencyKey: `sales-invoice:${invoice.id}:${item.id}`,
+      delta: -invoicedQty,
+      unitCost: await salesItemUnitCost(tx, item),
+      uom: item.product?.stockUnitName,
+      stockOptions: { checkAvailable: true },
+      reason: `Sales Invoice #${invoice.invoiceNumber}`,
+      reference: invoice.invoiceNumber,
+      createdBy: userId || invoice.createdBy || 'SYSTEM',
+      companyId: invoice.companyId,
+      locationId,
+      customerName: invoice.customerName || null,
     });
   }
 }
@@ -150,37 +138,30 @@ async function reverseSalesInvoiceStockOut(tx, { invoice, userId }) {
   });
   if (!outs.length) return { reversed: 0, skipped: false };
 
+  const cutover = await tx.inventoryFifoCutover.findUnique({ where: { companyId: invoice.companyId } });
   let reversed = 0;
   for (const mov of outs) {
-    const qty = Math.abs(Number(mov.quantity) || 0);
+    const qty = Math.abs(Number(mov.baseQuantity ?? mov.quantity) || 0);
     if (!(qty > 0) || !mov.productId) continue;
 
-    const adj = await adjustLocationStock(tx, {
-      companyId: invoice.companyId,
+    const original = cutover && await tx.inventoryFifoPosting.findUnique({ where: { movementId: mov.id } });
+    await postStockMovement(tx, {
       productId: mov.productId,
-      locationId: mov.locationId || null,
-      delta: qty,
-      reservedDelta: 0,
-      checkAvailable: false,
       productName: mov.productName,
-    });
-
-    await tx.stockMovement.create({
-      data: {
-        productId: mov.productId,
-        productName: mov.productName,
-        type: 'stock_in',
-        quantity: qty,
-        previousStock: adj.previousLocationStock,
-        newStock: adj.newLocationStock,
-        reason: `Reversal of Sales Invoice #${invoice.invoiceNumber}`,
-        reference: revMarker,
-        status: 'Completed',
-        createdBy: userId || invoice.createdBy || 'SYSTEM',
-        companyId: invoice.companyId,
-        locationId: mov.locationId || null,
-        customerName: invoice.customerName || null,
-      },
+      type: 'stock_in',
+      movementType: 'SALES_INVOICE_REVERSAL',
+      ...(original ? { fifo: { kind: 'restore', sourceId: original.id } } : {}),
+      idempotencyKey: `sales-invoice-reversal:${mov.id}`,
+      delta: qty,
+      unitCost: mov.totalValue != null ? Math.abs(mov.totalValue) / qty : mov.unitCost,
+      uom: mov.uom,
+      reversalOfId: mov.id,
+      reason: `Reversal of Sales Invoice #${invoice.invoiceNumber}`,
+      reference: revMarker,
+      createdBy: userId || invoice.createdBy || 'SYSTEM',
+      companyId: invoice.companyId,
+      locationId: mov.locationId || null,
+      customerName: invoice.customerName || null,
     });
     reversed += 1;
   }

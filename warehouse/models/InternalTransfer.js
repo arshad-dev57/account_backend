@@ -1,7 +1,7 @@
 // warehouse/models/InternalTransfer.js
 
 const prisma = require('../../prisma/client');
-const { adjustLocationStock } = require('../services/locationService');
+const { postStockMovement } = require('../services/stockPostingService');
 
 function generateTransferNumber() {
   const now = new Date();
@@ -207,59 +207,40 @@ async function create({ companyId, transferDate, fromLocationId, toLocationId, p
       const qty = Number(item.requestedQty) || 0;
       if (qty <= 0) continue;
 
-      await adjustLocationStock(tx, {
-        companyId,
+      const movement = {
         productId: item.productId,
+        productName: item.productName,
+        uom: item.unit,
+        reference: transferNumber,
+        companyId,
+        fromLocationId,
+        toLocationId,
+        createdBy,
+        movementDate: now,
+      };
+      const dispatch = await postStockMovement(tx, {
+        ...movement,
         locationId: fromLocationId,
+        type: 'transfer_out',
+        movementType: 'TRANSFER_OUT',
+        fifo: { kind: 'dispatch', destinationId: toLocationId },
+        idempotencyKey: `transfer:${transfer.id}:${item.id}:out`,
         delta: -qty,
-        checkAvailable: true,
-        productName: item.productName,
+        stockOptions: { checkAvailable: true, absorbLegacyStock: false },
+        reason: `Internal Transfer ${transferNumber} - Sent to ${to.name}`,
+        notes: `Transfer to ${to.name}`,
       });
-      await adjustLocationStock(tx, {
-        companyId,
-        productId: item.productId,
+      await postStockMovement(tx, {
+        ...movement,
         locationId: toLocationId,
+        type: 'transfer_in',
+        movementType: 'TRANSFER_IN',
+        ...(dispatch.fifoPostingId ? { fifo: { kind: 'receiveTransfer', sourceId: dispatch.fifoPostingId } } : {}),
+        idempotencyKey: `transfer:${transfer.id}:${item.id}:in`,
         delta: qty,
-        productName: item.productName,
-      });
-
-      await tx.stockMovement.create({
-        data: {
-          productId: item.productId,
-          productName: item.productName,
-          type: 'transfer_out',
-          quantity: -qty,
-          previousStock: 0,
-          newStock: 0,
-          reason: `Internal Transfer ${transferNumber} - Sent to ${to.name}`,
-          reference: transferNumber,
-          notes: `Transfer to ${to.name}`,
-          companyId,
-          locationId: fromLocationId,
-          fromLocationId,
-          toLocationId,
-          createdBy,
-          status: 'Completed',
-        },
-      });
-      await tx.stockMovement.create({
-        data: {
-          productId: item.productId,
-          productName: item.productName,
-          type: 'transfer_in',
-          quantity: qty,
-          previousStock: 0,
-          newStock: 0,
-          reason: `Internal Transfer ${transferNumber} - Received from ${from.name}`,
-          reference: transferNumber,
-          notes: `Transfer from ${from.name}`,
-          companyId,
-          locationId: toLocationId,
-          fromLocationId,
-          toLocationId,
-          createdBy,
-          status: 'Completed',
-        },
+        stockOptions: { absorbLegacyStock: false },
+        reason: `Internal Transfer ${transferNumber} - Received from ${from.name}`,
+        notes: `Transfer from ${from.name}`,
       });
     }
 
@@ -383,37 +364,28 @@ async function dispatch(arg1, arg2, arg3) {
       const qty = dispatchMap[item.id] !== undefined ? dispatchMap[item.id] : item.requestedQty;
       if (qty <= 0) continue;
 
-      // Deduct from source warehouse
-      await adjustLocationStock(tx, {
-        companyId,
+      if (qty > item.requestedQty) {
+        throw Object.assign(new Error('Dispatched quantity exceeds requested quantity.'), { statusCode: 400 });
+      }
+      await postStockMovement(tx, {
         productId: item.productId,
-        locationId: existing.fromLocationId,
-        delta: -qty,
-        checkAvailable: true,
         productName: item.productName,
+        type: 'transfer_out',
+        movementType: 'TRANSFER_OUT',
+        fifo: { kind: 'dispatch', destinationId: existing.toLocationId },
+        idempotencyKey: `transfer:${id}:${item.id}:out`,
+        delta: -qty,
+        uom: item.unit,
+        stockOptions: { checkAvailable: true, absorbLegacyStock: false },
+        reason: `Internal Transfer ${existing.transferNumber} - Dispatched to ${existing.toLocation?.name}`,
+        reference: existing.transferNumber,
+        notes: `Transfer to ${existing.toLocation?.name || existing.toLocationId}`,
+        companyId,
+        locationId: existing.fromLocationId,
+        fromLocationId: existing.fromLocationId,
+        toLocationId: existing.toLocationId,
+        createdBy: userId,
       });
-
-      // Record stock movement (stock_out from source)
-      await tx.stockMovement.create({
-        data: {
-          productId: item.productId,
-          productName: item.productName,
-          type: 'transfer_out',
-          quantity: -qty,
-          previousStock: 0,
-          newStock: 0,
-          reason: `Internal Transfer ${existing.transferNumber} - Dispatched to ${existing.toLocation?.name}`,
-          reference: existing.transferNumber,
-          notes: `Transfer to ${existing.toLocation?.name || existing.toLocationId}`,
-          companyId,
-          locationId: existing.fromLocationId,
-          fromLocationId: existing.fromLocationId,
-          toLocationId: existing.toLocationId,
-          createdBy: userId,
-          status: 'Completed',
-        },
-      });
-
       // Update dispatched qty on item
       await tx.internalTransferItem.update({
         where: { id: item.id },
@@ -422,7 +394,7 @@ async function dispatch(arg1, arg2, arg3) {
     }
 
     const transfer = await tx.internalTransfer.update({
-      where: { id },
+      where: { id, status: 'Confirmed' },
       data: {
         status: 'InTransit',
         dispatchedBy: userId,
@@ -468,36 +440,32 @@ async function receive(arg1, arg2, arg3) {
       const qty = receiveMap[item.id] !== undefined ? receiveMap[item.id] : item.dispatchedQty;
       if (qty <= 0) continue;
 
-      // Add to destination warehouse
-      await adjustLocationStock(tx, {
-        companyId,
+      if (qty > item.dispatchedQty) {
+        throw Object.assign(new Error('Received quantity exceeds dispatched quantity.'), { statusCode: 400 });
+      }
+      const dispatch = await tx.inventoryFifoPosting.findUnique({
+        where: { companyId_postingKey: { companyId, postingKey: `transfer:${id}:${item.id}:out` } },
+        select: { id: true },
+      });
+      await postStockMovement(tx, {
         productId: item.productId,
-        locationId: existing.toLocationId,
-        delta: qty,
         productName: item.productName,
+        type: 'transfer_in',
+        movementType: 'TRANSFER_IN',
+        ...(dispatch ? { fifo: { kind: 'receiveTransfer', sourceId: dispatch.id } } : {}),
+        idempotencyKey: `transfer:${id}:${item.id}:in`,
+        delta: qty,
+        uom: item.unit,
+        stockOptions: { absorbLegacyStock: false },
+        reason: `Internal Transfer ${existing.transferNumber} - Received from ${existing.fromLocation?.name}`,
+        reference: existing.transferNumber,
+        notes: `Transfer from ${existing.fromLocation?.name || existing.fromLocationId}`,
+        companyId,
+        locationId: existing.toLocationId,
+        fromLocationId: existing.fromLocationId,
+        toLocationId: existing.toLocationId,
+        createdBy: userId,
       });
-
-      // Record stock movement (stock_in at destination)
-      await tx.stockMovement.create({
-        data: {
-          productId: item.productId,
-          productName: item.productName,
-          type: 'transfer_in',
-          quantity: qty,
-          previousStock: 0,
-          newStock: 0,
-          reason: `Internal Transfer ${existing.transferNumber} - Received from ${existing.fromLocation?.name}`,
-          reference: existing.transferNumber,
-          notes: `Transfer from ${existing.fromLocation?.name || existing.fromLocationId}`,
-          companyId,
-          locationId: existing.toLocationId,
-          fromLocationId: existing.fromLocationId,
-          toLocationId: existing.toLocationId,
-          createdBy: userId,
-          status: 'Completed',
-        },
-      });
-
       await tx.internalTransferItem.update({
         where: { id: item.id },
         data: { receivedQty: qty },
@@ -505,7 +473,7 @@ async function receive(arg1, arg2, arg3) {
     }
 
     const transfer = await tx.internalTransfer.update({
-      where: { id },
+      where: { id, status: 'InTransit' },
       data: {
         status: 'Received',
         receivedBy: userId,
@@ -568,28 +536,27 @@ async function cancel(arg1, arg2, arg3) {
       if (alreadyReversed === 0) {
         for (const item of existing.items) {
           if ((item.dispatchedQty || 0) <= 0) continue;
-          await adjustLocationStock(tx, {
-            companyId,
-            productId: item.productId,
-            locationId: existing.fromLocationId,
-            delta: item.dispatchedQty,
-            productName: item.productName,
+          const dispatch = await tx.inventoryFifoPosting.findUnique({
+            where: { companyId_postingKey: { companyId, postingKey: `transfer:${id}:${item.id}:out` } },
+            select: { id: true },
           });
-          await tx.stockMovement.create({
-            data: {
-              productId: item.productId,
-              productName: item.productName,
-              type: 'transfer_cancel',
-              quantity: item.dispatchedQty,
-              previousStock: 0,
-              newStock: 0,
-              reason: `Cancelled Transfer ${existing.transferNumber} - Stock returned to source`,
-              reference: existing.transferNumber,
-              companyId,
-              locationId: existing.fromLocationId,
-              createdBy: userId,
-              status: 'Completed',
-            },
+          await postStockMovement(tx, {
+            productId: item.productId,
+            productName: item.productName,
+            type: 'transfer_cancel',
+            movementType: 'TRANSFER_CANCEL',
+            ...(dispatch ? { fifo: { kind: 'receiveTransfer', sourceId: dispatch.id } } : {}),
+            idempotencyKey: `transfer:${id}:${item.id}:cancel`,
+            delta: item.dispatchedQty,
+            uom: item.unit,
+            stockOptions: { absorbLegacyStock: false },
+            reason: `Cancelled Transfer ${existing.transferNumber} - Stock returned to source`,
+            reference: existing.transferNumber,
+            companyId,
+            locationId: existing.fromLocationId,
+            fromLocationId: existing.fromLocationId,
+            toLocationId: existing.toLocationId,
+            createdBy: userId,
           });
         }
       }

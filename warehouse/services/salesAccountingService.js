@@ -88,29 +88,21 @@ async function findOrCreateSalesReturnsAccount(tx, companyId, userId) {
   return acc;
 }
 
+async function salesItemUnitCost(tx, item) {
+  const explicitCost = Number(item.unitCost) || 0;
+  if (explicitCost || !item.productId) return explicitCost;
+  const product = item.product || await tx.product.findUnique({
+    where: { id: item.productId },
+    select: { costPrice: true, averageCost: true, lastPurchasePrice: true, standardCost: true },
+  });
+  return Number(product?.averageCost) || Number(product?.costPrice) ||
+    Number(product?.lastPurchasePrice) || Number(product?.standardCost) || 0;
+}
+
 async function computeItemsCOGS(tx, items) {
   let total = 0;
   for (const item of items) {
-    let cost = Number(item.unitCost) || 0;
-    if (!cost && item.productId) {
-      const product =
-        item.product ||
-        (await tx.product.findUnique({
-          where: { id: item.productId },
-          select: {
-            costPrice: true,
-            averageCost: true,
-            lastPurchasePrice: true,
-            standardCost: true,
-          },
-        }));
-      cost =
-        Number(product?.averageCost) ||
-        Number(product?.costPrice) ||
-        Number(product?.lastPurchasePrice) ||
-        Number(product?.standardCost) ||
-        0;
-    }
+    const cost = await salesItemUnitCost(tx, item);
     const qty = Number(item.quantity ?? item.returnQuantity) || 0;
     total += cost * qty;
   }
@@ -224,6 +216,7 @@ async function postSalesReturnAccounting(tx, params) {
     items,
     userId,
     companyId,
+    skipInventory = false,
   } = params;
 
   const refundAmount = Number(returnRecord.totalRefund) || 0;
@@ -259,7 +252,7 @@ async function postSalesReturnAccounting(tx, params) {
     },
   ];
 
-  const totalCOGS = await computeItemsCOGS(tx, items);
+  const totalCOGS = skipInventory ? 0 : await computeItemsCOGS(tx, items);
   if (totalCOGS > 0) {
     const cogsAcc = await findOrCreateCOGSAccount(tx, companyId, userId);
     const inventoryAcc = await findOrCreateInventoryAccount(
@@ -378,6 +371,7 @@ async function postRefundPaymentAccounting(tx, params) {
 module.exports = {
   findOrCreateCOGSAccount,
   postSalesInvoiceCOGS,
+  salesItemUnitCost,
   reverseSalesInvoiceCOGS,
   postSalesReturnAccounting,
   postRefundPaymentAccounting,

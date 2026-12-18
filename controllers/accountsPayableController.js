@@ -180,6 +180,31 @@ function computePurchaseOpenBalance(inv) {
   return { grandTotal, paidAmount, outstanding };
 }
 
+function payableTimingFields(dueDate) {
+  const now = new Date();
+  now.setHours(0, 0, 0, 0);
+  if (!dueDate) {
+    return {
+      daysPastDue: 0,
+      daysUntilDue: null,
+      agingBucket: 'Current'
+    };
+  }
+  const due = new Date(dueDate);
+  due.setHours(0, 0, 0, 0);
+  const daysPastDue = Math.floor((now - due) / (1000 * 60 * 60 * 24));
+  let agingBucket = 'Current';
+  if (daysPastDue > 90) agingBucket = '90+';
+  else if (daysPastDue > 60) agingBucket = '61-90';
+  else if (daysPastDue > 30) agingBucket = '31-60';
+  else if (daysPastDue > 0) agingBucket = '1-30';
+  return {
+    daysPastDue: Math.max(0, daysPastDue),
+    daysUntilDue: daysPastDue < 0 ? Math.abs(daysPastDue) : 0,
+    agingBucket
+  };
+}
+
 function purchaseInvoiceToBillShape(inv) {
   const { grandTotal, paidAmount, outstanding } = computePurchaseOpenBalance(inv);
   let status = 'Unpaid';
@@ -189,6 +214,7 @@ function purchaseInvoiceToBillShape(inv) {
 
   const supplierName =
     inv.supplierName || inv.supplier?.name || '';
+  const timing = payableTimingFields(inv.dueDate);
 
   return {
     id: inv.id,
@@ -212,6 +238,7 @@ function purchaseInvoiceToBillShape(inv) {
         },
     date: inv.invoiceDate,
     dueDate: inv.dueDate,
+    paymentTerms: inv.paymentTerms || 'Net 30',
     items: (inv.items || []).map((i) => ({
       description: i.productName || i.sku || '',
       quantity: i.quantity,
@@ -231,7 +258,8 @@ function purchaseInvoiceToBillShape(inv) {
     notes: inv.notes || '',
     source: 'purchaseInvoice',
     invoiceStatus: inv.invoiceStatus,
-    paymentStatus: inv.paymentStatus
+    paymentStatus: inv.paymentStatus,
+    ...timing
   };
 }
 
@@ -248,19 +276,23 @@ function billOpenBalance(bill) {
 function billToResponseShape(bill) {
   const { totalAmount, paidAmount, outstanding } = billOpenBalance(bill);
   const vendor = bill.vendor || {};
+  const timing = payableTimingFields(bill.dueDate);
   return {
     ...bill,
     supplierId: bill.vendorId || vendor.id,
     supplierName: bill.vendorName || vendor.name || '',
+    paymentTerms: bill.paymentTerms || null,
     totalAmount,
     paidAmount,
     outstanding,
-    source: bill.source || 'bill'
+    source: bill.source || 'bill',
+    ...timing
   };
 }
 
 function computeOpenPayablesSummary(openPayables) {
   const now = new Date();
+  now.setHours(0, 0, 0, 0);
   const endOfWeek = new Date(now);
   endOfWeek.setDate(now.getDate() + (7 - now.getDay()));
   const endOfMonth = new Date(now.getFullYear(), now.getMonth() + 1, 0);
@@ -294,12 +326,31 @@ function computeOpenPayablesSummary(openPayables) {
     )
     .reduce((sum, doc) => sum + (Number(doc.outstanding) || 0), 0);
 
+  const aging = {
+    current: 0,
+    days1to30: 0,
+    days31to60: 0,
+    days61to90: 0,
+    days90plus: 0
+  };
+  for (const doc of openPayables) {
+    const outstanding = Number(doc.outstanding) || 0;
+    if (outstanding <= 0 || doc.status === 'Paid') continue;
+    const timing = payableTimingFields(doc.dueDate);
+    if (timing.agingBucket === 'Current') aging.current += outstanding;
+    else if (timing.agingBucket === '1-30') aging.days1to30 += outstanding;
+    else if (timing.agingBucket === '31-60') aging.days31to60 += outstanding;
+    else if (timing.agingBucket === '61-90') aging.days61to90 += outstanding;
+    else aging.days90plus += outstanding;
+  }
+
   return {
     totalOutstanding,
     overdue,
     dueThisWeek,
     dueThisMonth,
-    totalBills: openPayables.length
+    totalBills: openPayables.length,
+    aging
   };
 }
 
@@ -410,6 +461,7 @@ exports.getSuppliers = async (req, res) => {
         if (outstanding <= 0) status = 'Paid';
         else if (bill.dueDate && new Date(bill.dueDate) < now) status = 'Overdue';
         else if (paidAmount > 0) status = 'Partial';
+        const timing = payableTimingFields(bill.dueDate);
         return {
           id: bill.id,
           supplierId: bill.vendorId,
@@ -419,11 +471,13 @@ exports.getSuppliers = async (req, res) => {
           source: 'bill',
           date: bill.date,
           dueDate: bill.dueDate,
+          paymentTerms: bill.paymentTerms || null,
           amount: totalAmount,
           totalAmount,
           paidAmount,
           outstanding,
-          status
+          status,
+          ...timing
         };
       }),
       ...purchaseInvoices.map((inv) => {
@@ -437,12 +491,16 @@ exports.getSuppliers = async (req, res) => {
           source: 'purchaseInvoice',
           date: shaped.date,
           dueDate: shaped.dueDate,
+          paymentTerms: shaped.paymentTerms,
           amount: shaped.totalAmount,
           totalAmount: shaped.totalAmount,
           paidAmount: shaped.paidAmount,
           outstanding: shaped.outstanding,
           status: shaped.status,
-          items: shaped.items
+          items: shaped.items,
+          daysPastDue: shaped.daysPastDue,
+          daysUntilDue: shaped.daysUntilDue,
+          agingBucket: shaped.agingBucket
         };
       })
     ];
@@ -1631,12 +1689,27 @@ exports.getAgedPayables = async (req, res) => {
       supplier.bills.push({
         id: bill.id,
         billNumber: bill.billNumber,
+        invoiceNumber: bill.invoiceNumber || bill.billNumber,
         date: bill.date,
         dueDate: bill.dueDate,
+        paymentTerms: bill.paymentTerms || null,
         amount: bill.totalAmount,
         paidAmount: bill.paidAmount || 0,
         outstanding,
-        daysPastDue: Math.max(0, daysPastDue)
+        daysPastDue: Math.max(0, daysPastDue),
+        daysUntilDue: daysPastDue < 0 ? Math.abs(daysPastDue) : 0,
+        agingBucket:
+          daysPastDue <= 0
+            ? 'Current'
+            : daysPastDue <= 30
+              ? '1-30'
+              : daysPastDue <= 60
+                ? '31-60'
+                : daysPastDue <= 90
+                  ? '61-90'
+                  : '90+',
+        status: bill.status,
+        source: bill.source || 'bill'
       });
     }
 

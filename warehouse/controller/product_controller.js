@@ -398,9 +398,38 @@ const getProducts = async (req, res) => {
       }
     }
 
+    const fifoStockValues = new Map();
+    let fifoTransit = new Map();
+    let fifoCurrency = null;
+    let liveFifo = false;
+    if (req.query.stockValuation === 'current' && products.length) {
+      const { getFifoCutover } = require('../services/fifoPostingService');
+      const cutover = await getFifoCutover(prisma, companyId);
+      if (cutover) {
+        liveFifo = true;
+        const { readFifoBalances, readFifoTransit } = require('../services/fifoBalanceService');
+        const productIds = products.map((product) => product.id);
+        const [balances, company, transit] = await Promise.all([
+          readFifoBalances(prisma, cutover, { productIds, locationId }),
+          prisma.company.findUnique({ where: { id: companyId }, select: { baseCurrency: { select: { code: true } } } }),
+          locationId ? null : readFifoTransit(prisma, companyId, productIds),
+        ]);
+        fifoCurrency = company?.baseCurrency?.code || null;
+        if (transit) fifoTransit = transit;
+        for (const row of balances.values()) {
+          fifoStockValues.set(row.productId, (fifoStockValues.get(row.productId) || 0) + row.value);
+        }
+      }
+    }
+
     const data = products.map((p) => {
       // Prisma rows → plain object so location stock reliably overrides company total
       const plain = JSON.parse(JSON.stringify(p));
+      if (liveFifo) {
+        plain.fifoStockValue = fifoStockValues.get(p.id) ?? 0;
+        plain.stockValueCurrency = fifoCurrency;
+        if (!locationId) plain.fifoInTransitValue = fifoTransit.get(p.id) ?? 0;
+      }
       if (!locationStockMap) {
         return {
           ...plain,

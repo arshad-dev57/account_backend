@@ -9,6 +9,9 @@ const {
   postStockInAccounting,
   postStockOutAccounting
 } = require('../warehouse/services/stockAccountingService');
+const { recordStockMovement } = require('../warehouse/services/stockPostingService');
+const { getFifoCutover, postFifoEvent } = require('../warehouse/services/fifoPostingService');
+const { fifoError } = require('../warehouse/services/fifoReplay');
 const { toNum, emptyToNull } = require('./manufacturingAccess');
 
 const ORDER_TRANSITIONS = {
@@ -236,12 +239,18 @@ async function postStockOut(tx, {
   movementDate,
   skipMovement,
   skipAccounting,
-  accountingReasonKey
+  accountingReasonKey,
+  fifo
 }) {
   const amount = stockQty(qty);
   if (!amount || !locationId || !productId) return null;
   const reservedOut = reservedQty == null ? amount : Math.min(amount, stockQty(reservedQty));
   try {
+    const cutover = await getFifoCutover(tx, companyId, { lock: true });
+    const fifoRule = fifo || (reason === 'Production Issue (Material Issue)' && reference ? { kind: 'material', productionKey: reference } : null);
+    if (cutover && (!fifoRule || skipMovement || skipAccounting)) {
+      throw fifoError('This manufacturing operation has no FIFO accounting rule.');
+    }
     const adj = await adjustLocationStock(tx, {
       companyId,
       productId,
@@ -250,39 +259,36 @@ async function postStockOut(tx, {
       reservedDelta: reservedOut ? -reservedOut : 0,
       checkAvailable: !allowNegative,
       productName,
-      allowNegative: Boolean(allowNegative)
+      fifoAuthorized: Boolean(cutover),
+      absorbLegacyStock: !cutover,
+      allowNegative: !cutover && Boolean(allowNegative)
     });
     // Stock Ledger reads stock_movements — qty-only adjust is not enough for reporting.
     // Callers that already write a richer movement (e.g. textile winding) pass skipMovement.
     const cost = unitCost != null && Number.isFinite(Number(unitCost)) ? Number(unitCost) : null;
     let movement = null;
     if (!skipMovement) {
-      movement = await tx.stockMovement.create({
-        data: {
-          productId,
-          productName: productName || 'Item',
-          type: 'stock_out',
-          movementType: 'PRODUCTION_CONSUMPTION',
-          quantity: amount,
-          baseQuantity: amount,
-          enteredQuantity: amount,
-          conversionFactor: 1,
-          previousStock: adj.previousLocationStock,
-          newStock: adj.newLocationStock,
-          unitCost: cost,
-          totalValue: cost != null ? cost * amount : null,
-          reason: reason || 'Production Issue',
-          reference: reference || null,
-          status: 'Completed',
-          notes: notes || null,
-          createdBy: createdBy || 'SYSTEM',
-          companyId,
-          locationId,
-          movementDate: movementDate ? new Date(movementDate) : new Date()
-        }
-      });
+      movement = await recordStockMovement(tx, {
+        productId,
+        productName: productName || 'Item',
+        type: 'stock_out',
+        movementType: 'PRODUCTION_CONSUMPTION',
+        quantity: amount,
+        delta: -amount,
+        enteredQuantity: amount,
+        conversionFactor: 1,
+        unitCost: cost,
+        fifo: fifoRule,
+        reason: reason || 'Production Issue',
+        reference: reference || null,
+        notes: notes || null,
+        createdBy: createdBy || 'SYSTEM',
+        companyId,
+        locationId,
+        movementDate: movementDate ? new Date(movementDate) : new Date()
+      }, adj, cutover);
     }
-    if (!skipAccounting && movement && cost != null && cost > 0) {
+    if (!cutover && !skipAccounting && movement && cost != null && cost > 0) {
       await postStockOutAccounting(tx, {
         reasonKey: accountingReasonKey || 'production_issue',
         companyId,
@@ -294,7 +300,7 @@ async function postStockOut(tx, {
         movementId: movement.id
       });
     }
-    return { ...adj, quantity: amount, movementId: movement?.id || null };
+    return { ...adj, quantity: amount, movementId: movement?.id || null, fifoPostingId: movement?.fifoPostingId || null };
   } catch (error) {
     error.status = error.statusCode || error.status || 400;
     throw error;
@@ -315,49 +321,52 @@ async function postStockIn(tx, {
   movementDate,
   skipMovement,
   skipAccounting,
-  accountingReasonKey
+  accountingReasonKey,
+  fifo
 }) {
   const amount = stockQty(qty);
   if (!amount || !locationId || !productId) return null;
   try {
+    const cutover = await getFifoCutover(tx, companyId, { lock: true });
+    const fifoRule = fifo;
+    if (cutover && (!fifoRule || skipMovement || skipAccounting)) {
+      throw fifoError('This manufacturing operation has no FIFO accounting rule.');
+    }
     const adj = await adjustLocationStock(tx, {
       companyId,
       productId,
       locationId,
       delta: amount,
       reservedDelta: 0,
+      fifoAuthorized: Boolean(cutover),
+      absorbLegacyStock: !cutover,
       productName
     });
     // Finished goods / by-product receipt must appear on Stock Ledger.
     const cost = unitCost != null && Number.isFinite(Number(unitCost)) ? Number(unitCost) : null;
     let movement = null;
     if (!skipMovement) {
-      movement = await tx.stockMovement.create({
-        data: {
-          productId,
-          productName: productName || 'Item',
-          type: 'stock_in',
-          movementType: 'PRODUCTION_RECEIPT',
-          quantity: amount,
-          baseQuantity: amount,
-          enteredQuantity: amount,
-          conversionFactor: 1,
-          previousStock: adj.previousLocationStock,
-          newStock: adj.newLocationStock,
-          unitCost: cost,
-          totalValue: cost != null ? cost * amount : null,
-          reason: reason || 'Production Receipt',
-          reference: reference || null,
-          status: 'Completed',
-          notes: notes || null,
-          createdBy: createdBy || 'SYSTEM',
-          companyId,
-          locationId,
-          movementDate: movementDate ? new Date(movementDate) : new Date()
-        }
-      });
+      movement = await recordStockMovement(tx, {
+        productId,
+        productName: productName || 'Item',
+        type: 'stock_in',
+        movementType: 'PRODUCTION_RECEIPT',
+        quantity: amount,
+        delta: amount,
+        enteredQuantity: amount,
+        conversionFactor: 1,
+        unitCost: cost,
+        fifo: fifoRule,
+        reason: reason || 'Production Receipt',
+        reference: reference || null,
+        notes: notes || null,
+        createdBy: createdBy || 'SYSTEM',
+        companyId,
+        locationId,
+        movementDate: movementDate ? new Date(movementDate) : new Date()
+      }, adj, cutover);
     }
-    if (!skipAccounting && movement && cost != null && cost > 0) {
+    if (!cutover && !skipAccounting && movement && cost != null && cost > 0) {
       await postStockInAccounting(tx, {
         reasonKey: accountingReasonKey || 'production_receipt',
         companyId,
@@ -369,7 +378,7 @@ async function postStockIn(tx, {
         movementId: movement.id
       });
     }
-    return { ...adj, quantity: amount, movementId: movement?.id || null };
+    return { ...adj, quantity: amount, movementId: movement?.id || null, fifoPostingId: movement?.fifoPostingId || null };
   } catch (error) {
     error.status = error.statusCode || error.status || 400;
     throw error;
@@ -388,7 +397,24 @@ async function reverseIssuedMaterials(tx, order, { companyId, userId, reason } =
       iss.fromLocationId &&
       iss.componentId
   );
+  const cutover = await getFifoCutover(tx, companyId, { lock: true });
+  const usedSources = new Set();
   for (const iss of issues) {
+    let fifo;
+    if (cutover) {
+      const originals = await tx.inventoryFifoPosting.findMany({
+        where: {
+          companyId,
+          movement: { productId: iss.componentId, locationId: iss.fromLocationId, reference: order.orderNumber || order.id },
+          input: { path: ['kind'], equals: 'material' },
+        },
+        orderBy: [{ postingDate: 'asc' }, { sequence: 'asc' }],
+      });
+      const original = originals.find((source) => !usedSources.has(source.id) && source.input.quantity === stockQty(iss.issuedQuantity));
+      if (!original) throw fifoError('Original material issue layers could not be matched.');
+      usedSources.add(original.id);
+      fifo = { kind: 'restore', sourceId: original.id, productionKey: order.orderNumber || order.id };
+    }
     const unitCost =
       iss.component?.costPrice != null && Number.isFinite(Number(iss.component.costPrice))
         ? Number(iss.component.costPrice)
@@ -404,7 +430,8 @@ async function reverseIssuedMaterials(tx, order, { companyId, userId, reason } =
       reason: reason || 'Cancel Production Issue',
       notes: `Reversal of material issue ${iss.issueNumber || iss.id}`,
       unitCost,
-      accountingReasonKey: 'production_issue_return'
+      accountingReasonKey: 'production_issue_return',
+      fifo
     });
     await tx.manufacturingMaterialIssue.update({
       where: { id: iss.id },
@@ -414,6 +441,24 @@ async function reverseIssuedMaterials(tx, order, { companyId, userId, reason } =
         updatedBy: userId || undefined
       }
     });
+  }
+  if (cutover) {
+    const productionKey = order.orderNumber || order.id;
+    const originals = await tx.inventoryFifoPosting.findMany({
+      where: {
+        companyId,
+        AND: [
+          { input: { path: ['kind'], equals: 'conversion' } },
+          { input: { path: ['productionKey'], equals: productionKey } },
+        ],
+      },
+    });
+    for (const original of originals) {
+      await postFifoEvent(tx, cutover, {
+        postingKey: `reverse-conversion:${original.id}`, postingDate: new Date(), userId,
+        input: { kind: 'reverseConversion', sourceId: original.id, productionKey, reference: productionKey },
+      });
+    }
   }
   return issues.length;
 }
@@ -426,17 +471,49 @@ async function reverseFinishedGoodsReceipt(tx, order, { companyId, userId } = {}
   if (!order.inventoryPosted || qty <= 0) return 0;
   const locationId = order.finishedGoodsWarehouseId || order.locationId;
   if (!locationId || !order.productId) return 0;
-  const unitCost =
-    order.product?.costPrice != null && Number.isFinite(Number(order.product.costPrice))
-      ? Number(order.product.costPrice)
-      : undefined;
+  const cutover = await getFifoCutover(tx, companyId, { lock: true });
+  if (cutover) {
+    const originals = await tx.inventoryFifoPosting.findMany({
+      where: {
+        companyId, movement: { productId: order.productId, reference: order.orderNumber || order.id },
+        input: { path: ['kind'], equals: 'finished' },
+      },
+      orderBy: [{ postingDate: 'asc' }, { sequence: 'asc' }],
+    });
+    if (stockQty(originals.reduce((sum, original) => sum + original.input.quantity, 0)) !== stockQty(qty)) {
+      throw fifoError('Finished-goods cancellation requires the original FIFO receipts.');
+    }
+    for (const original of originals) {
+      await postStockOut(tx, {
+        companyId, productId: order.productId, productName: order.productName,
+        locationId: original.input.locationId, qty: original.input.quantity, reservedQty: 0,
+        createdBy: userId, reference: order.orderNumber || order.id, reason: 'Cancel Production Receipt',
+        fifo: { kind: 'reverseReceipt', sourceId: original.id },
+      });
+    }
+    return qty;
+  }
+  const receipts = await tx.stockMovement.findMany({
+    where: {
+      companyId, productId: order.productId, locationId,
+      reference: order.orderNumber || order.id, status: 'Completed',
+      movementType: 'PRODUCTION_RECEIPT', reason: 'Production Receipt',
+    },
+    select: { quantity: true, baseQuantity: true, totalValue: true },
+  });
+  const received = receipts.reduce((total, receipt) => total + (receipt.baseQuantity ?? receipt.quantity), 0);
+  if (stockQty(received) !== stockQty(qty) || receipts.some((receipt) => receipt.totalValue == null)) {
+    throw Object.assign(new Error('Cannot reverse finished goods without the original costed receipts.'), { statusCode: 409 });
+  }
+  const unitCost = receipts.reduce((total, receipt) => total + receipt.totalValue, 0) / qty;
   await postStockOut(tx, {
     companyId,
     productId: order.productId,
     locationId,
     qty,
     productName: order.productName || order.product?.name,
-    allowNegative: true,
+    allowNegative: false,
+    reservedQty: 0,
     createdBy: userId,
     reference: order.orderNumber || order.id,
     reason: 'Cancel Production Receipt',
@@ -584,7 +661,36 @@ function orderCostBreakdown(order) {
   };
 }
 
+async function productionReceiptCost(tx, companyId, order, quantity, allocationQuantity) {
+  const reference = order.orderNumber || order.id;
+  const issues = await tx.stockMovement.findMany({
+    where: {
+      companyId, reference, status: 'Completed', movementType: 'PRODUCTION_CONSUMPTION',
+      reason: 'Production Issue (Material Issue)',
+    },
+    select: { totalValue: true },
+  });
+  const issuedValue = issues.reduce((sum, issue) => sum + (issue.totalValue || 0), 0);
+  if (issues.length && issues.every((issue) => issue.totalValue != null)) {
+    return {
+      unitCost: issuedValue / Math.max(quantity, allocationQuantity, 1),
+      costBasis: 'recorded material issues',
+    };
+  }
+
+  const bomQuantity = Number(order.bom?.quantity || 0);
+  const bomCost = Number(order.bom?.totalEstimatedCost || 0);
+  if (bomQuantity > 0 && bomCost > 0) {
+    return { unitCost: bomCost / bomQuantity, costBasis: 'BOM estimate' };
+  }
+
+  const estimatedCost = Number(orderCostBreakdown(order).unitCost || 0);
+  if (estimatedCost > 0) return { unitCost: estimatedCost, costBasis: 'production cost estimate' };
+  return { unitCost: order.product?.costPrice ?? undefined, costBasis: 'item cost' };
+}
+
 module.exports = {
+  productionReceiptCost,
   ORDER_TRANSITIONS,
   canonicalStatus,
   SOURCE_WAREHOUSE_REQUIRED,

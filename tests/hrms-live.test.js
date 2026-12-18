@@ -606,62 +606,60 @@ async function run() {
     }
   });
 
-  check('sidebar structure matches the inspected ERPNext workspaces', async () => {
+  check('sidebar structure is the simplified daily HR menu', async () => {
     const data = await expectOk('GET', '/api/hr/workspaces', hrToken, null, first.companyId);
-    // Sections and the dashboard link were read off https://hrms-rje-xre.nvi.frappe.cloud
-    // workspace by workspace; the tree below is that observation, item for item.
     const expected = {
-      'hr-setup': { dashboard: true, sections: ['Masters'] },
-      tenure: { dashboard: true, sections: ['Templates', 'Grievance', 'Training', 'Reports'] },
-      recruitment: { dashboard: true, sections: ['Templates', 'Planning', 'Reports', 'Setup'] },
+      'hr-setup': { sections: ['Organization Settings'] },
+      tenure: { sections: ['Lifecycle', 'Grievance', 'Reports'] },
+      recruitment: { sections: ['Setup', 'Reports'] },
       'shift-and-attendance': {
-        dashboard: true,
-        sections: ['Attendance', 'Shift Assignments', 'Shift Setup', 'Timesheets', 'Overtime', 'Reports']
+        sections: ['Attendance', 'Shifts / Roster', 'Requests', 'Shift Setup', 'Reports']
       },
-      leaves: { dashboard: false, sections: ['Leave Allocations', 'Holidays', 'Leave Setup', 'Reports'] },
-      expenses: { dashboard: true, sections: ['Expenses & Advances', 'Travel', 'Accounting Entries', 'Reports'] },
-      performance: { dashboard: false, sections: ['Reports', 'Setup'] },
-      'tax-and-benefits': {
-        dashboard: false,
-        sections: ['Income Tax', 'Flexible Benefits', 'Gratuity', 'Reports', 'Tax & Exemption Setup']
-      },
-      payroll: { dashboard: true, sections: ['Reports', 'Setup'] }
+      leaves: { sections: ['Balances', 'Leave Settings'] },
+      expenses: { sections: ['Reports', 'Expense Settings'] },
+      performance: { sections: ['Reports', 'Setup'] },
+      'tax-and-benefits': { sections: ['Income Tax', 'Reports', 'Tax & Benefits Setup'] },
+      payroll: { sections: ['Reports', 'Payroll Settings'] }
     };
     for (const ws of data.workspaces) {
       const want = expected[ws.slug];
-      assert.ok(want, `${ws.slug} was not inspected in ERPNext`);
-      assert.deepStrictEqual(ws.items.filter((i) => i.kind === 'section').map((i) => i.section), want.sections, `${ws.slug} sections`);
-      const hasDashboard = ws.items.some((i) => i.kind === 'dashboard');
-      assert.strictEqual(hasDashboard, want.dashboard, `${ws.slug} dashboard link`);
-      assert.strictEqual(ws.items[0].kind, 'home', `${ws.slug} must open with Home`);
+      assert.ok(want, `${ws.slug} missing from simplified nav expectation`);
+      assert.deepStrictEqual(
+        ws.items.filter((i) => i.kind === 'section').map((i) => i.section),
+        want.sections,
+        `${ws.slug} sections`
+      );
+      assert.strictEqual(ws.items[0].kind, 'home', `${ws.slug} must open with a single landing`);
+      assert.strictEqual(ws.items[0].label, 'Dashboard', `${ws.slug} landing label`);
+      assert.ok(!ws.items.some((i) => i.kind === 'dashboard'), `${ws.slug} must not duplicate Dashboard`);
     }
 
     const shift = data.workspaces.find((ws) => ws.slug === 'shift-and-attendance');
     const attendanceSection = shift.items.find((i) => i.section === 'Attendance');
     assert.deepStrictEqual(
       attendanceSection.items.map((i) => i.label),
-      ['Employee Checkin', 'Attendance', 'Employee Attendance Tool', 'Attendance Request']
+      ['Attendance', 'Employee Checkin', 'Attendance Tool', 'Live Tracking']
     );
-    const reportsSection = shift.items.find((i) => i.section === 'Reports');
-    assert.deepStrictEqual(
-      reportsSection.items.map((i) => [i.label, i.available]),
-      [
-        ['Monthly Attendance Sheet', true],
-        ['Shift Attendance', true],
-        ['Employee Hours Utilization Based On Timesheet', false],
-        ['Project Profitability', false]
-      ]
+
+    const expenses = data.workspaces.find((ws) => ws.slug === 'expenses');
+    assert.ok(!expenses.items.some((i) => i.section === 'Accounting Entries'), 'Accounting Entries removed from HR');
+    assert.ok(
+      !expenses.items
+        .flatMap((i) => i.items || [])
+        .some((i) => /Accounts Payable|Accounts Receivable|General Ledger|Payment Entry|Journal Entry/.test(i.label || '')),
+      'Accounting module links must stay out of HR Expenses'
     );
 
     const payroll = data.workspaces.find((ws) => ws.slug === 'payroll');
     assert.deepStrictEqual(
       payroll.items.find((i) => i.section === 'Reports').items.map((i) => i.label),
-      ['Employee CTC Break-up', 'Salary Register', 'Accounts Payable', 'General Ledger']
+      ['Employee CTC Break-up', 'Salary Register']
     );
     assert.ok(
-      payroll.items.some((i) => i.label === 'Salary Withholding' && i.available === false),
-      'Salary Withholding is an ERPNext payroll document and must be listed'
+      payroll.items.some((i) => i.label === 'Salary Withholding'),
+      'Salary Withholding stays reachable in Payroll'
     );
+    assert.strictEqual(data.trackingLinks.length, 0, 'Live Tracking is not repeated on every workspace');
 
     // employees lose the setup-style blocks, header included
     const asEmployee = await expectOk('GET', '/api/hr/workspaces', employeeToken, null, first.companyId);
@@ -672,7 +670,10 @@ async function run() {
       assert.deepStrictEqual(ws.extraDocuments, [], `${ws.slug} must not expose manager-only masters`);
     }
     const tenure = asEmployee.workspaces.find((ws) => ws.slug === 'tenure');
-    assert.ok(tenure.items.some((i) => i.label === 'Employee Onboarding'), 'the employee keeps the non-setup links');
+    const tenureLabels = tenure.items.flatMap((i) =>
+      i.items ? i.items.map((child) => child.label) : [i.label]
+    );
+    assert.ok(tenureLabels.includes('Employee Onboarding'), 'the employee keeps lifecycle links');
     const asManager = await expectOk('GET', '/api/hr/workspaces', hrToken, null, first.companyId);
     const managerTenure = asManager.workspaces.find((ws) => ws.slug === 'tenure');
     assert.ok(managerTenure.items.some((i) => i.section === 'Reports'), 'the HR manager keeps the Reports block');

@@ -2,10 +2,8 @@
 
 const prisma = require('../../prisma/client');
 const { postSalesReturnAccounting } = require('../services/salesAccountingService');
-const {
-  resolveLocationId,
-  adjustLocationStock,
-} = require('../services/locationService');
+const { resolveLocationId } = require('../services/locationService');
+const { postStockMovement, restoreFifoIssues } = require('../services/stockPostingService');
 const { allocateNextNumber } = require('../../services/documentNumberingService');
 
 class ReturnModel {
@@ -428,6 +426,7 @@ class ReturnModel {
       if (returnRecord.returnStatus === 'Completed') return returnRecord;
 
       const companyId = returnRecord.companyId;
+      const cutover = await require('../services/fifoPostingService').getFifoCutover(tx, companyId, { lock: true });
       let locationId = returnRecord.order?.locationId || null;
       if (returnRecord.returnType === 'Sales Return') {
         locationId = await resolveLocationId(
@@ -442,62 +441,44 @@ class ReturnModel {
         const qty = Number(item.returnQuantity) || 0;
         if (qty <= 0) continue;
 
-        if (returnRecord.returnType === 'Sales Return') {
-          const { previousLocationStock, newLocationStock } =
-            await adjustLocationStock(tx, {
-              companyId,
-              productId: item.productId,
-              locationId,
-              delta: qty,
-            });
-          await tx.stockMovement.create({
-            data: {
-              productId: item.productId,
-              productName: item.productName,
-              type: 'stock_in',
-              quantity: qty,
-              previousStock: previousLocationStock,
-              newStock: newLocationStock,
-              reason: `Sales Return #${returnRecord.returnNumber}`,
-              reference: returnRecord.returnNumber,
-              status: 'Completed',
-              createdBy: userId,
-              companyId,
-              locationId,
-            },
+        const isSalesReturn = returnRecord.returnType === 'Sales Return';
+        const isPurchaseReturn = returnRecord.returnType === 'Purchase Return';
+        if (!isSalesReturn && !isPurchaseReturn) continue;
+        if (isSalesReturn && cutover) {
+          await restoreFifoIssues(tx, {
+            companyId, productId: item.productId, sourceOrderId: returnRecord.orderId,
+            quantity: qty, productName: item.productName, createdBy: userId,
+            reason: 'Sales Return', reference: returnRecord.returnNumber,
           });
-        } else if (returnRecord.returnType === 'Purchase Return') {
-          // Purchase return: decrease stock at PO location when available
-          if (locationId) {
-            await adjustLocationStock(tx, {
-              companyId,
-              productId: item.productId,
-              locationId,
-              delta: -qty,
-            });
-          } else {
-            await tx.product.update({
-              where: { id: item.productId },
-              data: {
-                currentStock: { decrement: qty },
-                availableStock: { decrement: qty },
-              },
-            });
-          }
+          continue;
         }
+        await postStockMovement(tx, {
+          productId: item.productId,
+          productName: item.productName,
+          type: isSalesReturn ? 'stock_in' : 'stock_out',
+          movementType: isSalesReturn ? 'SALES_RETURN' : 'PURCHASE_RETURN',
+          delta: isSalesReturn ? qty : -qty,
+          stockOptions: { checkAvailable: isPurchaseReturn },
+          reason: `${returnRecord.returnType} #${returnRecord.returnNumber}`,
+          reference: returnRecord.returnNumber,
+          createdBy: userId,
+          companyId,
+          locationId,
+        });
       }
 
       if (returnRecord.returnType === 'Sales Return') {
         await postSalesReturnAccounting(tx, {
           returnRecord,
           items: returnRecord.items,
+          skipInventory: Boolean(cutover),
           userId,
           companyId: returnRecord.companyId,
         });
       }
 
       return await tx.return.update({
-        where: { id },
+        where: { id, returnStatus: returnRecord.returnStatus },
         data: {
           returnStatus: 'Completed',
           receivedDate: receivedDate || new Date(),

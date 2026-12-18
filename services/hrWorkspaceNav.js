@@ -1,15 +1,16 @@
 'use strict';
 
 /**
- * The HR navigation reproduces the "Workspace Sidebar" definitions shipped with
- * Frappe HR (the workspace_sidebar documents of github.com/frappe/hrms), including
- * the workspace names, section order and item labels.
+ * HR workspace navigation — simplified for daily use.
+ *
+ * Pages and DocTypes stay registered and reachable by URL / forms / search.
+ * This file only controls what appears in the sidebar and top nav.
  *
  * target:
  *   { kind: 'document', resource }  served by /api/hr/docs/:resource
  *   { kind: 'page', href }          an existing Bisonstechs screen
  *   { kind: 'report' | 'tool' | 'settings' | 'dashboard' }
- *   available: false                ERPNext has it, Bisonstechs does not yet
+ *   available: false                listed but not yet implemented
  */
 
 const workspaces = [
@@ -23,7 +24,7 @@ const workspaces = [
       { kind: 'document', label: 'Employee', resource: 'employee' },
       { kind: 'page', label: 'Organizational Chart', href: '/hr/org-chart', doctype: 'Organizational Chart' },
       {
-        section: 'Masters',
+        section: 'Organization Settings',
         items: [
           { kind: 'page', label: 'Company', href: '/companies', doctype: 'Company' },
           { kind: 'document', label: 'Branch', resource: 'branch' },
@@ -31,7 +32,10 @@ const workspaces = [
           { kind: 'document', label: 'Designation', resource: 'designation' },
           { kind: 'document', label: 'Employee Group', resource: 'employee-group' },
           { kind: 'document', label: 'Employee Grade', resource: 'employee-grade' },
-          { kind: 'document', label: 'Settings', resource: 'hr-settings', doctype: 'HR Settings' }
+          { kind: 'document', label: 'Employment Type', resource: 'employment-type' },
+          { kind: 'document', label: 'Gender', resource: 'gender' },
+          { kind: 'document', label: 'Salutation', resource: 'salutation' },
+          { kind: 'document', label: 'HR Settings', resource: 'hr-settings', doctype: 'HR Settings' }
         ]
       }
     ]
@@ -43,30 +47,21 @@ const workspaces = [
     icon: 'user-round-cog',
     dashboard: 'Employee Lifecycle',
     items: [
-      { kind: 'document', label: 'Employee Onboarding', resource: 'employee-onboarding' },
-      { kind: 'document', label: 'Employee Separation', resource: 'employee-separation' },
       {
-        section: 'Templates',
+        section: 'Lifecycle',
         items: [
-          { kind: 'document', label: 'Employee Onboarding Template', resource: 'employee-onboarding-template' },
-          { kind: 'document', label: 'Employee Separation Template', resource: 'employee-separation-template' }
+          { kind: 'document', label: 'Employee Onboarding', resource: 'employee-onboarding' },
+          { kind: 'document', label: 'Employee Transfer', resource: 'employee-transfer' },
+          { kind: 'document', label: 'Employee Separation', resource: 'employee-separation' },
+          { kind: 'document', label: 'Exit Interview', resource: 'exit-interview' },
+          { kind: 'document', label: 'Full and Final Statement', resource: 'full-and-final-statement' }
         ]
       },
       {
         section: 'Grievance',
         items: [
-          { kind: 'document', label: 'Grievance Type', resource: 'grievance-type' },
-          { kind: 'document', label: 'Employee Grievance', resource: 'employee-grievance' }
-        ]
-      },
-      {
-        section: 'Training',
-        items: [
-          { kind: 'document', label: 'Employee Skill Map', resource: 'employee-skill-map' },
-          { kind: 'document', label: 'Training Program', resource: 'training-program' },
-          { kind: 'document', label: 'Training Event', resource: 'training-event' },
-          { kind: 'document', label: 'Training Feedback', resource: 'training-feedback' },
-          { kind: 'document', label: 'Training Result', resource: 'training-result' }
+          { kind: 'document', label: 'Employee Grievance', resource: 'employee-grievance' },
+          { kind: 'document', label: 'Grievance Type', resource: 'grievance-type' }
         ]
       },
       {
@@ -77,8 +72,7 @@ const workspaces = [
           { kind: 'report', label: 'Employee Information', report: 'employee-information' },
           { kind: 'report', label: 'Employee Analytics', report: 'employee-analytics' }
         ]
-      },
-      { kind: 'document', label: 'Settings', resource: 'hr-settings', doctype: 'HR Settings' }
+      }
     ]
   },
   {
@@ -95,16 +89,14 @@ const workspaces = [
       { kind: 'document', label: 'Job Offer', resource: 'job-offer' },
       { kind: 'document', label: 'Appointment Letter', resource: 'appointment-letter' },
       {
-        section: 'Templates',
+        section: 'Setup',
         items: [
+          { kind: 'document', label: 'Skill', resource: 'skill' },
+          { kind: 'document', label: 'Interview Type', resource: 'interview-type' },
+          { kind: 'tool', label: 'Job Portal', href: '/hr/recruitment/jobs', doctype: 'Job Opening' },
           { kind: 'document', label: 'Job Opening Template', resource: 'job-opening-template' },
           { kind: 'document', label: 'Job Offer Term Template', resource: 'job-offer-term-template' },
-          { kind: 'document', label: 'Appointment Letter Template', resource: 'appointment-letter-template' }
-        ]
-      },
-      {
-        section: 'Planning',
-        items: [
+          { kind: 'document', label: 'Appointment Letter Template', resource: 'appointment-letter-template' },
           { kind: 'document', label: 'Job Requisition', resource: 'job-requisition' },
           { kind: 'document', label: 'Staffing Plan', resource: 'staffing-plan' },
           { kind: 'document', label: 'Employee Referral', resource: 'employee-referral' }
@@ -113,41 +105,37 @@ const workspaces = [
       {
         section: 'Reports',
         items: [{ kind: 'report', label: 'Recruitment Analytics', report: 'recruitment-analytics' }]
-      },
-      {
-        section: 'Setup',
-        items: [
-          { kind: 'document', label: 'Skill', resource: 'skill' },
-          { kind: 'document', label: 'Interview Type', resource: 'interview-type' },
-          { kind: 'tool', label: 'Job Portal', href: '/hr/recruitment/jobs', doctype: 'Job Opening' }
-        ]
-      },
-      { kind: 'document', label: 'Settings', resource: 'hr-settings', doctype: 'HR Settings' }
+      }
     ]
   },
   {
     slug: 'shift-and-attendance',
-    label: 'Shift & Attendance',
+    label: 'Attendance & Shifts',
     module: 'Shift and Attendance',
     icon: 'fingerprint',
     dashboard: 'Attendance',
     items: [
-      { kind: 'document', label: 'Roster', resource: 'shift-assignment', doctype: 'Roster' },
       {
         section: 'Attendance',
         items: [
-          { kind: 'document', label: 'Employee Checkin', resource: 'employee-checkin' },
           { kind: 'document', label: 'Attendance', resource: 'attendance' },
-          { kind: 'tool', label: 'Employee Attendance Tool', href: '/hr/attendance/mark', doctype: 'Employee Attendance Tool' },
-          { kind: 'document', label: 'Attendance Request', resource: 'attendance-request' }
+          { kind: 'document', label: 'Employee Checkin', resource: 'employee-checkin' },
+          { kind: 'tool', label: 'Attendance Tool', href: '/hr/attendance/mark', doctype: 'Employee Attendance Tool' },
+          { kind: 'page', label: 'Live Tracking', href: '/hr/live-tracking', doctype: 'Live Tracking' }
         ]
       },
       {
-        section: 'Shift Assignments',
+        section: 'Shifts / Roster',
         items: [
-          { kind: 'document', label: 'Shift Assignment', resource: 'shift-assignment' },
+          { kind: 'document', label: 'Roster', resource: 'shift-assignment', doctype: 'Roster' },
           { kind: 'document', label: 'Shift Schedule Assignment', resource: 'shift-schedule-assignment' },
-          { kind: 'tool', label: 'Shift Assignment Tool', href: '/hr/shifts/assignment-tool', doctype: 'Shift Assignment Tool' },
+          { kind: 'tool', label: 'Shift Assignment Tool', href: '/hr/shifts/assignment-tool', doctype: 'Shift Assignment Tool' }
+        ]
+      },
+      {
+        section: 'Requests',
+        items: [
+          { kind: 'document', label: 'Attendance Request', resource: 'attendance-request' },
           { kind: 'document', label: 'Shift Request', resource: 'shift-request' }
         ]
       },
@@ -160,20 +148,6 @@ const workspaces = [
         ]
       },
       {
-        section: 'Timesheets',
-        items: [
-          { kind: 'document', label: 'Activity Type', resource: 'activity-type' },
-          { kind: 'document', label: 'Timesheet', resource: 'timesheet' }
-        ]
-      },
-      {
-        section: 'Overtime',
-        items: [
-          { kind: 'document', label: 'Overtime Type', resource: 'overtime-type' },
-          { kind: 'document', label: 'Overtime Slip', resource: 'overtime-slip' }
-        ]
-      },
-      {
         section: 'Reports',
         items: [
           { kind: 'report', label: 'Monthly Attendance Sheet', report: 'monthly-attendance-sheet' },
@@ -181,13 +155,12 @@ const workspaces = [
           { kind: 'report', label: 'Employee Hours Utilization Based On Timesheet', report: 'employee-hours-utilization' },
           { kind: 'report', label: 'Project Profitability', report: 'project-profitability' }
         ]
-      },
-      { kind: 'document', label: 'Settings', resource: 'hr-settings', doctype: 'HR Settings' }
+      }
     ]
   },
   {
     slug: 'leaves',
-    label: 'Leaves',
+    label: 'Leave',
     module: 'Leaves',
     icon: 'tree-palm',
     dashboard: 'Leaves',
@@ -195,38 +168,27 @@ const workspaces = [
       { kind: 'document', label: 'Leave Application', resource: 'leave-application' },
       { kind: 'document', label: 'Leave Encashment', resource: 'leave-encashment' },
       {
-        section: 'Leave Allocations',
-        items: [
-          { kind: 'document', label: 'Leave Allocation', resource: 'leave-allocation' },
-          { kind: 'document', label: 'Leave Policy Assignment', resource: 'leave-policy-assignment' },
-          { kind: 'tool', label: 'Leave Control Panel', href: '/hr/leaves/control-panel', doctype: 'Leave Control Panel' }
-        ]
-      },
-      {
-        section: 'Holidays',
-        items: [
-          { kind: 'document', label: 'Holiday List', resource: 'holiday-list' },
-          { kind: 'document', label: 'Holiday List Assignment', resource: 'holiday-list-assignment' }
-        ]
-      },
-      {
-        section: 'Leave Setup',
-        items: [
-          { kind: 'document', label: 'Leave Type', resource: 'leave-type' },
-          { kind: 'document', label: 'Leave Policy', resource: 'leave-policy' },
-          { kind: 'document', label: 'Leave Period', resource: 'leave-period' },
-          { kind: 'document', label: 'Leave Block List', resource: 'leave-block-list' }
-        ]
-      },
-      {
-        section: 'Reports',
+        section: 'Balances',
         items: [
           { kind: 'report', label: 'Leave Balance', report: 'employee-leave-balance' },
           { kind: 'report', label: 'Leave Balance Summary', report: 'employee-leave-balance-summary' },
           { kind: 'report', label: 'Employees Working on a Holiday', report: 'employees-working-on-holiday' }
         ]
       },
-      { kind: 'document', label: 'Settings', resource: 'hr-settings', doctype: 'HR Settings' }
+      {
+        section: 'Leave Settings',
+        items: [
+          { kind: 'document', label: 'Leave Allocation', resource: 'leave-allocation' },
+          { kind: 'document', label: 'Leave Policy Assignment', resource: 'leave-policy-assignment' },
+          { kind: 'tool', label: 'Leave Control Panel', href: '/hr/leaves/control-panel', doctype: 'Leave Control Panel' },
+          { kind: 'document', label: 'Holiday List', resource: 'holiday-list' },
+          { kind: 'document', label: 'Holiday List Assignment', resource: 'holiday-list-assignment' },
+          { kind: 'document', label: 'Leave Type', resource: 'leave-type' },
+          { kind: 'document', label: 'Leave Policy', resource: 'leave-policy' },
+          { kind: 'document', label: 'Leave Period', resource: 'leave-period' },
+          { kind: 'document', label: 'Leave Block List', resource: 'leave-block-list' }
+        ]
+      }
     ]
   },
   {
@@ -236,42 +198,19 @@ const workspaces = [
     icon: 'receipt',
     dashboard: 'Expense Claims',
     items: [
-      {
-        section: 'Expenses & Advances',
-        items: [
-          { kind: 'document', label: 'Expense Claim', resource: 'expense-claim' },
-          { kind: 'document', label: 'Employee Advance', resource: 'employee-advance' },
-          { kind: 'document', label: 'Expense Claim Type', resource: 'expense-claim-type' }
-        ]
-      },
-      {
-        section: 'Travel',
-        items: [
-          { kind: 'document', label: 'Purpose of Travel', resource: 'purpose-of-travel' },
-          { kind: 'document', label: 'Travel Request', resource: 'travel-request' },
-          { kind: 'document', label: 'Vehicle Log', resource: 'vehicle-log' },
-          { kind: 'document', label: 'Driver', resource: 'driver' },
-          { kind: 'document', label: 'Vehicle', resource: 'vehicle' }
-        ]
-      },
-      {
-        section: 'Accounting Entries',
-        items: [
-          { kind: 'page', label: 'Payment Entry', href: '/accounting/purchase-payments', doctype: 'Payment Entry' },
-          { kind: 'page', label: 'Journal Entry', href: '/accounting/journal-entries', doctype: 'Journal Entry' }
-        ]
-      },
+      { kind: 'document', label: 'Expense Claim', resource: 'expense-claim' },
+      { kind: 'document', label: 'Employee Advance', resource: 'employee-advance' },
       {
         section: 'Reports',
         items: [
           { kind: 'report', label: 'Unpaid Expense Claim', report: 'unpaid-expense-claim' },
-          { kind: 'report', label: 'Vehicle Expenses', report: 'vehicle-expenses' },
-          { kind: 'page', label: 'Accounts Receivable', href: '/accounting/accounts-receivable', report: 'Accounts Receivable' },
-          { kind: 'page', label: 'Accounts Payable', href: '/accounting/accounts-payable', report: 'Accounts Payable' },
-          { kind: 'page', label: 'General Ledger', href: '/accounting/general-ledger', report: 'General Ledger' }
+          { kind: 'report', label: 'Vehicle Expenses', report: 'vehicle-expenses' }
         ]
       },
-      { kind: 'document', label: 'Settings', resource: 'hr-settings', doctype: 'HR Settings' }
+      {
+        section: 'Expense Settings',
+        items: [{ kind: 'document', label: 'Expense Claim Type', resource: 'expense-claim-type' }]
+      }
     ]
   },
   {
@@ -315,21 +254,6 @@ const workspaces = [
         ]
       },
       {
-        section: 'Flexible Benefits',
-        items: [
-          { kind: 'document', label: 'Benefit Claim', resource: 'benefit-claim' },
-          { kind: 'document', label: 'Benefit Application', resource: 'benefit-application' },
-          { kind: 'document', label: 'Benefit Ledger', resource: 'employee-benefit-ledger' }
-        ]
-      },
-      {
-        section: 'Gratuity',
-        items: [
-          { kind: 'document', label: 'Gratuity Rule', resource: 'gratuity-rule' },
-          { kind: 'document', label: 'Gratuity', resource: 'gratuity' }
-        ]
-      },
-      {
         section: 'Reports',
         items: [
           { kind: 'report', label: 'Income Tax Computation', report: 'income-tax-computation' },
@@ -338,7 +262,7 @@ const workspaces = [
         ]
       },
       {
-        section: 'Tax & Exemption Setup',
+        section: 'Tax & Benefits Setup',
         items: [
           { kind: 'document', label: 'Income Tax Slab', resource: 'income-tax-slab' },
           { kind: 'document', label: 'Exemption Category', resource: 'exemption-category' },
@@ -355,7 +279,6 @@ const workspaces = [
     dashboard: 'Payroll',
     items: [
       { kind: 'document', label: 'Payroll Entry', resource: 'payroll-entry' },
-      { kind: 'document', label: 'Salary Structure Assignment', resource: 'salary-structure-assignment' },
       { kind: 'document', label: 'Salary Slip', resource: 'salary-slip' },
       { kind: 'document', label: 'Additional Salary', resource: 'additional-salary' },
       { kind: 'document', label: 'Salary Withholding', resource: 'salary-withholding' },
@@ -363,51 +286,32 @@ const workspaces = [
         section: 'Reports',
         items: [
           { kind: 'report', label: 'Employee CTC Break-up', report: 'employee-ctc-breakup' },
-          { kind: 'report', label: 'Salary Register', report: 'salary-register' },
-          { kind: 'page', label: 'Accounts Payable', href: '/accounting/accounts-payable', report: 'Accounts Payable' },
-          { kind: 'page', label: 'General Ledger', href: '/accounting/general-ledger', report: 'General Ledger' }
+          { kind: 'report', label: 'Salary Register', report: 'salary-register' }
         ]
       },
       {
-        section: 'Setup',
+        section: 'Payroll Settings',
         items: [
+          { kind: 'document', label: 'Salary Structure Assignment', resource: 'salary-structure-assignment' },
           { kind: 'document', label: 'Salary Component', resource: 'salary-component' },
           { kind: 'document', label: 'Salary Structure', resource: 'salary-structure' },
-          { kind: 'document', label: 'Settings', resource: 'payroll-settings', doctype: 'Payroll Settings' }
+          { kind: 'document', label: 'Payroll Settings', resource: 'payroll-settings', doctype: 'Payroll Settings' }
         ]
       }
     ]
   }
 ];
 
-// Bisonstechs-only capabilities that must stay reachable after the rebuild.
-// Attendance itself is now linked from the Shift & Attendance workspace, exactly
-// like the ERPNext sidebar does, so it is not repeated here.
-const trackingLinks = [{ label: 'Live Tracking', href: '/hr/live-tracking' }];
+// Live Tracking lives under Attendance & Shifts only — not repeated on every workspace.
+const trackingLinks = [];
 
-// Every ERPNext workspace sidebar starts with a "Home" link to the workspace
-// itself, and the workspaces that ship a Dashboard also link it. Both are
-// generated instead of repeated by hand so the item order stays verifiable
-// against the source JSON.
-const WITH_DASHBOARD = new Set([
-  'hr-setup',
-  'tenure',
-  'recruitment',
-  'shift-and-attendance',
-  'leaves',
-  'expenses',
-  'performance',
-  'tax-and-benefits',
-  'payroll'
-]);
-
+// One landing per workspace (label Dashboard). The separate /dashboard charts route
+// stays available by URL but is no longer a second sidebar entry.
 for (const ws of workspaces) {
-  const items = [{ kind: 'home', label: 'Home', href: `/hr/${ws.slug}` }, ...ws.items];
-  if (WITH_DASHBOARD.has(ws.slug)) {
-    // Shift & Attendance lists its Roster page before the Dashboard
-    const at = ws.slug === 'shift-and-attendance' ? 2 : 1;
-    items.splice(at, 0, { kind: 'dashboard', label: 'Dashboard', href: `/hr/${ws.slug}/dashboard`, doctype: ws.dashboard });
-  }
+  const items = [
+    { kind: 'home', label: 'Dashboard', href: `/hr/${ws.slug}` },
+    ...ws.items
+  ];
   for (const item of items) {
     if (item.section && !item.kind) {
       item.kind = 'section';
@@ -417,36 +321,44 @@ for (const ws of workspaces) {
   ws.items = items;
 }
 
-// Registered DocTypes the ERPNext sidebars do not link — they are reached from
-// the forms that use them. They stay out of the sidebar above and are surfaced
-// here instead.
+// Specialist / rarely used DocTypes — kept reachable for resources() and direct
+// URLs, but not shown as "Linked masters" in the daily sidebar (see frontend).
 const extraDocuments = {
-  // ERPNext keeps Gender and Salutation in the Contacts module, so the HR Setup
-  // sidebar never links them; the documents still exist because Employee links
-  // to them, so they are offered as masters here.
-  'hr-setup': [
-    { label: 'Employment Type', resource: 'employment-type' },
-    { label: 'Gender', resource: 'gender' },
-    { label: 'Salutation', resource: 'salutation' }
-  ],
-  // Exit Interview / Full & Final / Daily Work Summary exist as DocTypes in
-  // Frappe HR but are not linked from the cloud Tenure sidebar — reachable via
-  // search / related forms, mirrored here as linked masters.
   tenure: [
-    { label: 'Employee Transfer', resource: 'employee-transfer' },
-    { label: 'Exit Interview', resource: 'exit-interview' },
-    { label: 'Full and Final Statement', resource: 'full-and-final-statement' },
+    { label: 'Employee Onboarding Template', resource: 'employee-onboarding-template' },
+    { label: 'Employee Separation Template', resource: 'employee-separation-template' },
+    { label: 'Employee Skill Map', resource: 'employee-skill-map' },
+    { label: 'Training Program', resource: 'training-program' },
+    { label: 'Training Event', resource: 'training-event' },
+    { label: 'Training Feedback', resource: 'training-feedback' },
+    { label: 'Training Result', resource: 'training-result' },
     { label: 'Daily Work Summary Group', resource: 'daily-work-summary-group' },
     { label: 'Daily Work Summary', resource: 'daily-work-summary' }
   ],
-  // Offer Term is only reachable through the Job Offer Term Template link in
-  // ERPNext (no workspace sidebar entry), so it is offered as a linked master.
   recruitment: [{ label: 'Offer Term', resource: 'offer-term' }],
-  // Compensatory Leave / Leave Adjustment are real DocTypes without Tenure/
-  // Leaves sidebar entries on the inspected cloud instance.
+  'shift-and-attendance': [
+    { label: 'Activity Type', resource: 'activity-type' },
+    { label: 'Timesheet', resource: 'timesheet' },
+    { label: 'Overtime Type', resource: 'overtime-type' },
+    { label: 'Overtime Slip', resource: 'overtime-slip' }
+  ],
   leaves: [
     { label: 'Compensatory Leave Request', resource: 'compensatory-leave-request' },
     { label: 'Leave Adjustment', resource: 'leave-adjustment' }
+  ],
+  expenses: [
+    { label: 'Purpose of Travel', resource: 'purpose-of-travel' },
+    { label: 'Travel Request', resource: 'travel-request' },
+    { label: 'Vehicle Log', resource: 'vehicle-log' },
+    { label: 'Driver', resource: 'driver' },
+    { label: 'Vehicle', resource: 'vehicle' }
+  ],
+  'tax-and-benefits': [
+    { label: 'Benefit Claim', resource: 'benefit-claim' },
+    { label: 'Benefit Application', resource: 'benefit-application' },
+    { label: 'Benefit Ledger', resource: 'employee-benefit-ledger' },
+    { label: 'Gratuity Rule', resource: 'gratuity-rule' },
+    { label: 'Gratuity', resource: 'gratuity' }
   ]
 };
 

@@ -44,6 +44,11 @@ async function getOrCreateInventorySettings(companyId) {
 
 async function updateInventorySettings(companyId, patch = {}) {
   await getOrCreateInventorySettings(companyId);
+  const cutover = await prisma.inventoryFifoCutover.findUnique({ where: { companyId }, select: { companyId: true } });
+  if (cutover && (patch.allowNegativeStock === true ||
+      (patch.valuationMethod && String(patch.valuationMethod).toUpperCase() !== 'FIFO'))) {
+    throw Object.assign(new Error('An active FIFO cutover requires FIFO and prohibits negative stock.'), { statusCode: 409 });
+  }
   const allowed = [
     'valuationMethod',
     'allowNegativeStock',

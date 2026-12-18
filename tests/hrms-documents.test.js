@@ -161,7 +161,9 @@ test('workspace navigation only references registered documents', () => {
   assert.strictEqual(nav.workspaces.length, 9, 'ERPNext HRMS ships nine workspaces');
   for (const ws of nav.workspaces) {
     assert.ok(ws.slug && ws.label, 'workspace needs a slug and a label');
-    assert.strictEqual(ws.items[0].kind, 'home', `${ws.slug} sidebar must start with Home like ERPNext`);
+    assert.strictEqual(ws.items[0].kind, 'home', `${ws.slug} sidebar must start with a single Dashboard landing`);
+    assert.strictEqual(ws.items[0].label, 'Dashboard', `${ws.slug} landing label`);
+    assert.ok(!ws.items.some((i) => i.kind === 'dashboard'), `${ws.slug} must not duplicate a second Dashboard link`);
     for (const item of ws.items) walk(item);
   }
 });

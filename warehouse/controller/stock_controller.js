@@ -891,6 +891,10 @@ const updateStockMovement = async (req, res) => {
       });
     }
 
+    if (status && await prisma.inventoryFifoPosting.findUnique({ where: { movementId: id } })) {
+      return res.status(409).json({ success: false, message: 'Reverse FIFO stock through its source document.' });
+    }
+
     const updateData = {};
     if (status) updateData.status = status;
     if (notes !== undefined) updateData.notes = notes;
@@ -939,6 +943,10 @@ const deleteStockMovement = async (req, res) => {
         success: false,
         message: 'Stock movement not found'
       });
+    }
+
+    if (await prisma.inventoryFifoCutover.findUnique({ where: { companyId } })) {
+      return res.status(409).json({ success: false, message: 'Reverse stock through its source document after FIFO cutover.' });
     }
 
     // ✅ Product must belong to company

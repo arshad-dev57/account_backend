@@ -3,7 +3,9 @@
  * MENU_ITEM → deduct ingredients; READY_ITEM → deduct own stock.
  * Retail READY_ITEM / trackInventory flows stay unchanged outside this module.
  */
-const { adjustLocationStock, resolveLocationId } = require('../../warehouse/services/locationService');
+const { postStockMovement } = require('../../warehouse/services/stockPostingService');
+const { getFifoCutover } = require('../../warehouse/services/fifoPostingService');
+const { resolveLocationId } = require('../../warehouse/services/locationService');
 
 const ITEM_TYPES = {
   MENU_ITEM: 'MENU_ITEM',
@@ -174,37 +176,15 @@ async function deductLineStock(tx, {
       const baseQty = round4((Number(row.quantity) || 0) * qty);
       if (baseQty <= 0) continue;
 
-      const adj = await adjustLocationStock(tx, {
-        companyId,
-        productId: ing.id,
-        locationId,
-        delta: -baseQty,
-        checkAvailable: true,
-        productName: ing.name,
-      });
-
-      const movement = await tx.stockMovement.create({
-        data: {
-          productId: ing.id,
-          productName: ing.name,
-          type: 'stock_out',
-          movementType,
-          quantity: baseQty,
-          enteredQuantity: baseQty,
-          baseQuantity: baseQty,
-          conversionFactor: 1,
-          uom: row.uom || ing.stockUnitName || 'Pcs',
-          previousStock: adj.previousLocationStock,
-          newStock: adj.newLocationStock,
-          unitCost: Number(ing.averageCost ?? ing.costPrice ?? 0),
-          totalValue: round4(Number(ing.averageCost ?? ing.costPrice ?? 0) * baseQty),
-          reason,
-          reference: reference || null,
-          notes: `Recipe ingredient for ${product.name} × ${qty}`,
-          locationId: locationId || null,
-          companyId,
-          createdBy: userId,
-        },
+      const movement = await postStockMovement(tx, {
+        productId: ing.id, productName: ing.name,
+        type: 'stock_out', movementType, delta: -baseQty, quantity: baseQty,
+        enteredQuantity: baseQty, conversionFactor: 1, uom: row.uom || ing.stockUnitName || 'Pcs',
+        unitCost: Number(ing.averageCost ?? ing.costPrice ?? 0),
+        fifo: { kind: 'issue' },
+        stockOptions: { checkAvailable: true },
+        reason, reference: reference || null, locationId: locationId || null,
+        companyId, createdBy: userId,
       });
       movements.push(movement);
     }
@@ -216,37 +196,15 @@ async function deductLineStock(tx, {
     return { movements: [], skipped: true };
   }
 
-  const adj = await adjustLocationStock(tx, {
-    companyId,
-    productId: product.id,
-    locationId,
-    delta: -qty,
-    checkAvailable: true,
-    productName: product.name,
-  });
-
-  const movement = await tx.stockMovement.create({
-    data: {
-      productId: product.id,
-      productName: product.name,
-      type: 'stock_out',
-      movementType,
-      quantity: qty,
-      enteredQuantity: qty,
-      baseQuantity: qty,
-      conversionFactor: 1,
-      uom: product.stockUnitName || 'Pcs',
-      previousStock: adj.previousLocationStock,
-      newStock: adj.newLocationStock,
-      unitCost: Number(product.averageCost ?? product.costPrice ?? 0),
-      totalValue: round4(Number(product.averageCost ?? product.costPrice ?? 0) * qty),
-      reason,
-      reference: reference || null,
-      notes: reason,
-      locationId: locationId || null,
-      companyId,
-      createdBy: userId,
-    },
+  const movement = await postStockMovement(tx, {
+    productId: product.id, productName: product.name,
+    type: 'stock_out', movementType, delta: -qty, quantity: qty,
+    enteredQuantity: qty, conversionFactor: 1, uom: product.stockUnitName || 'Pcs',
+    unitCost: Number(product.averageCost ?? product.costPrice ?? 0),
+    fifo: { kind: 'issue' },
+    stockOptions: { checkAvailable: true },
+    reason, reference: reference || null, locationId: locationId || null,
+    companyId, createdBy: userId,
   });
   movements.push(movement);
   return { movements, itemType };
@@ -261,6 +219,14 @@ async function deductByRecipeForOrder(tx, {
   userId = null,
 }) {
   if (!order) return { alreadyDeducted: true, movements: [] };
+  const cutover = await getFifoCutover(tx, companyId, { lock: true });
+  if (cutover) {
+    const claim = await tx.restaurantOrder.updateMany({
+      where: { id: order.id, companyId, stockDeductedAt: null },
+      data: { stockDeductedAt: new Date() },
+    });
+    if (claim.count !== 1) return { alreadyDeducted: true, movements: [] };
+  }
   if (order.stockDeductedAt) {
     return { alreadyDeducted: true, movements: [] };
   }

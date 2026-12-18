@@ -92,17 +92,28 @@ const getInventoryValuation = async (req, res) => {
       },
     });
 
+    const { getFifoCutover } = require('../services/fifoPostingService');
+    const { readFifoBalances } = require('../services/fifoBalanceService');
+    const cutover = await getFifoCutover(prisma, companyId);
+    const fifoValue = new Map();
+    if (cutover) {
+      const balances = await readFifoBalances(prisma, cutover, { locationId });
+      for (const row of balances.values()) {
+        fifoValue.set(row.productId, (fifoValue.get(row.productId) || 0) + row.value);
+      }
+    }
+
     const valuationData = products.map((product) => {
       const qty = locationId
         ? product.productStocks?.[0]?.currentStock ?? 0
         : product.currentStock || 0;
       // Inventory cost: averageCost (WAC) preferred — never selling price
-      const unitCost =
-        product.averageCost != null && product.averageCost > 0
+      const unitCost = cutover ? (qty ? (fifoValue.get(product.id) || 0) / qty : 0)
+        : product.averageCost != null && product.averageCost > 0
           ? product.averageCost
           : product.costPrice || 0;
       const sellingPrice = product.sellingPrice || 0;
-      const totalCostValue = qty * unitCost;
+      const totalCostValue = cutover ? (fifoValue.get(product.id) || 0) : qty * unitCost;
       const sellingValue = qty * sellingPrice;
       const potentialProfit = sellingValue - totalCostValue;
       const breakdown = packageBreakdown(qty, product.productUnits || []);

@@ -2,6 +2,7 @@
 
 const express = require('express');
 const router = express.Router();
+const { requirePermission } = require('../middleware/rbacMiddleware');
 const { protect } = require('../middleware/authMiddleware');
 const mfg = require('../controllers/manufacturingController');
 const mfgDocs = require('../controllers/mfgDocumentController');
@@ -89,6 +90,7 @@ router.post('/production-orders/:id/issue-materials', mfg.issueMaterials);
 router.post('/production-orders/:id/record-scrap', mfg.recordScrap);
 router.post('/production-orders/:id/record-byproducts', mfg.recordByproducts);
 router.post('/production-orders/:id/record-output', mfg.recordOutput);
+router.post('/production-orders/:id/conversion-cost', requirePermission('accounting.journal_entries.create'), mfg.recordConversionCost);
 router.get('/production-orders/:id', mfg.getProductionOrder);
 
 ['start', 'pause', 'resume', 'complete', 'report'].forEach((action) => {

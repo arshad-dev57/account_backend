@@ -1011,7 +1011,7 @@ const getSupplierLedger = async (req, res) => {
       return res.status(404).json({ success: false, message: 'Supplier not found' });
     }
 
-    const [invoices, payments, returns, creditNotes] = await Promise.all([
+    const [invoices, payments, returns, creditNotes, purchaseOrders, expenses] = await Promise.all([
       prisma.purchaseInvoice.findMany({
         where: {
           supplierId,
@@ -1052,6 +1052,38 @@ const getSupplierLedger = async (req, res) => {
           status: { not: 'Cancelled' },
         },
         orderBy: { creditDate: 'asc' },
+      }),
+      prisma.purchaseOrder.findMany({
+        where: {
+          supplierId,
+          companyId,
+          isActive: true,
+          isDeleted: false,
+        },
+        orderBy: [{ orderDate: 'desc' }, { createdAt: 'desc' }],
+        select: {
+          id: true,
+          orderNumber: true,
+          orderDate: true,
+          status: true,
+          grandTotal: true,
+          foreignAmount: true,
+          baseAmount: true,
+          currency: { select: { code: true, symbol: true } },
+          expectedDeliveryDate: true,
+          notes: true,
+        },
+      }),
+      prisma.expense.findMany({
+        where: {
+          vendorId: supplierId,
+          OR: [{ companyId }, { companyId: null }],
+          status: { not: 'Cancelled' },
+        },
+        orderBy: [{ date: 'desc' }, { createdAt: 'desc' }],
+        include: {
+          expenseAccount: { select: { id: true, code: true, name: true, type: true } },
+        },
       }),
     ]);
 
@@ -1153,6 +1185,36 @@ const getSupplierLedger = async (req, res) => {
       };
     });
 
+    const orderRows = purchaseOrders.map((order) => {
+      const amount =
+        Number(order.baseAmount ?? order.foreignAmount ?? order.grandTotal) || 0;
+      return {
+        id: order.id,
+        orderNumber: order.orderNumber,
+        orderDate: order.orderDate,
+        status: order.status,
+        amount,
+        currencyCode: order.currency?.code || supplier.currency?.code || null,
+        currencySymbol: order.currency?.symbol || supplier.currency?.symbol || null,
+        expectedDeliveryDate: order.expectedDeliveryDate || null,
+        notes: order.notes || null,
+      };
+    });
+
+    const expenseRows = expenses.map((expense) => ({
+      id: expense.id,
+      expenseNumber: expense.expenseNumber,
+      date: expense.date,
+      expenseType: expense.expenseType || 'Expense',
+      description: expense.description || '',
+      reference: expense.reference || null,
+      status: expense.status,
+      paymentMethod: expense.paymentMethod || null,
+      amount: Number(expense.totalAmount ?? expense.amount) || 0,
+      accountCode: expense.expenseAccount?.code || null,
+      accountName: expense.expenseAccount?.name || null,
+    }));
+
     res.status(200).json({
       success: true,
       data: {
@@ -1175,11 +1237,17 @@ const getSupplierLedger = async (req, res) => {
           currency: supplier.currency,
         },
         ledger,
+        purchaseOrders: orderRows,
+        expenses: expenseRows,
         totals: {
           foreignBalance,
           localBalance,
           creditNotes: creditNotes.reduce((s, c) => s + (Number(c.amount) || 0), 0),
           unappliedCredit: creditNotes.reduce((s, c) => s + (Number(c.remainingAmount) || 0), 0),
+          purchaseOrderCount: orderRows.length,
+          purchaseOrderValue: orderRows.reduce((s, o) => s + (Number(o.amount) || 0), 0),
+          expenseCount: expenseRows.length,
+          expenseValue: expenseRows.reduce((s, e) => s + (Number(e.amount) || 0), 0),
         },
       },
     });

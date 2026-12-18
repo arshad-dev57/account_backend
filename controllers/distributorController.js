@@ -592,7 +592,7 @@ exports.getCustomerAccount = async (req, res) => {
     const orderScope = { customerId: id, companyId, isDeleted: false };
     const deliveryScope = { customerId: id, companyId, isDeleted: false };
 
-    const [invoices, allInvoices, payments, orders, deliveries, creditNotes] =
+    const [invoices, allInvoices, payments, orders, deliveries, creditNotes, incomes] =
       await Promise.all([
         prisma.salesInvoice.findMany({
           where: { ...invoiceScope, ...dayRange("invoiceDate", start, end) },
@@ -653,6 +653,19 @@ exports.getCustomerAccount = async (req, res) => {
           where: { customerId: id, companyId, ...dayRange("date", start, end) },
           orderBy: { date: "asc" },
           take: 500
+        }),
+        prisma.income.findMany({
+          where: {
+            customerId: id,
+            status: { not: "Cancelled" },
+            OR: [{ companyId }, { companyId: null }],
+            ...dayRange("date", start, end)
+          },
+          orderBy: [{ date: "desc" }, { createdAt: "desc" }],
+          take: 500,
+          include: {
+            incomeAccount: { select: { id: true, code: true, name: true, type: true } }
+          }
         })
       ]);
 
@@ -952,7 +965,11 @@ exports.getCustomerAccount = async (req, res) => {
           deliveredOrders,
           undeliveredOrders: orderRows.length - deliveredOrders,
           deliveriesCount: deliveries.length,
-          openDeliveries
+          openDeliveries,
+          incomeCount: incomes.length,
+          incomeValue: round2(
+            incomes.reduce((sum, row) => sum + (Number(row.totalAmount ?? row.amount) || 0), 0)
+          )
         },
         orders: orderRows,
         deliveries: deliveries.map((d) => ({
@@ -1014,6 +1031,19 @@ exports.getCustomerAccount = async (req, res) => {
           remainingAmount: round2(cn.remainingAmount),
           status: cn.status,
           reason: cn.reason
+        })),
+        incomes: incomes.map((row) => ({
+          id: row.id,
+          incomeNumber: row.incomeNumber,
+          date: row.date,
+          incomeType: row.incomeType || "Income",
+          description: row.description || "",
+          reference: row.reference || null,
+          status: row.status,
+          paymentMethod: row.paymentMethod || null,
+          amount: round2(Number(row.totalAmount ?? row.amount) || 0),
+          accountCode: row.incomeAccount?.code || null,
+          accountName: row.incomeAccount?.name || null
         })),
         ledger: ledgerRows,
         monthly: Array.from(monthlyMap.values())

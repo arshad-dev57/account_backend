@@ -1669,28 +1669,10 @@ const completeOrder = wrap(async (req, res) => {
       );
     }
   }
-  const costBreak = workflow.orderCostBreakdown(order);
-  const bomUnit =
-    order.bom?.totalEstimatedCost != null && Number(order.bom.quantity || 0) > 0
-      ? Number(order.bom.totalEstimatedCost) / Number(order.bom.quantity)
-      : 0;
-  // GL / WIP: value FG from actual issued materials so WIP clears (BOM estimate can diverge).
-  const issuedMaterialCost = Number(costBreak.materialCost || 0);
-  const allocBase = Math.max(planned, produced, thisReceipt) || 1;
-  const issuedUnit =
-    issuedMaterialCost > 0 ? issuedMaterialCost / allocBase : 0;
-  // Prefer issued material valuation for stock + JE; fall back to BOM / product cost.
-  const unitCost =
-    issuedUnit > 0
-      ? issuedUnit
-      : bomUnit > 0
-        ? bomUnit
-        : Number(costBreak.unitCost || 0) > 0
-          ? Number(costBreak.unitCost)
-          : order.product?.costPrice != null
-            ? Number(order.product.costPrice)
-            : undefined;
   const updated = await prisma.$transaction(async (tx) => {
+    const { unitCost, costBasis } = await workflow.productionReceiptCost(
+      tx, req.mfg.companyId, order, thisReceipt, Math.max(planned, produced)
+    );
     await workflow.postStockIn(tx, {
       companyId: req.mfg.companyId,
       productId: order.productId,
@@ -1700,11 +1682,17 @@ const completeOrder = wrap(async (req, res) => {
       createdBy: req.mfg.userId,
       reference: order.orderNumber || order.id,
       reason: 'Production Receipt',
-      notes: `Finished goods received against ${order.orderNumber || order.id}`,
+      fifo: {
+        kind: 'finished',
+        productionKey: order.orderNumber || order.id,
+        wipFraction: nextStatus === 'Completed' ? 1 : Math.min(1, thisReceipt / Math.max(thisReceipt, planned - Number(order.producedQuantity || 0))),
+      },
+      notes: `Finished goods received against ${order.orderNumber || order.id}. Cost basis: ${costBasis}.`,
       unitCost,
       accountingReasonKey: 'production_receipt'
     });
-    if (unitCost != null && Number.isFinite(unitCost) && unitCost > 0) {
+    if (unitCost != null && Number.isFinite(unitCost) && unitCost > 0 &&
+        !await tx.inventoryFifoCutover.findUnique({ where: { companyId: req.mfg.companyId } })) {
       await tx.product.update({
         where: { id: order.productId },
         data: { costPrice: unitCost }
@@ -2050,19 +2038,9 @@ const workOrderAction = (action) =>
       await prisma.$transaction(async (tx) => {
         if (shouldReceiveFg) {
           const fullParent = await loadOrder(req.mfg.companyId, parent.id).catch(() => parent);
-          const costBreak = workflow.orderCostBreakdown(fullParent);
-          const bomUnit =
-            fullParent.bom?.totalEstimatedCost != null && Number(fullParent.bom.quantity || 0) > 0
-              ? Number(fullParent.bom.totalEstimatedCost) / Number(fullParent.bom.quantity)
-              : 0;
-          const unitCost =
-            bomUnit > 0
-              ? bomUnit
-              : Number(costBreak.unitCost || 0) > 0
-                ? Number(costBreak.unitCost)
-                : fullParent.product?.costPrice != null
-                  ? Number(fullParent.product.costPrice)
-                  : undefined;
+          const { unitCost, costBasis } = await workflow.productionReceiptCost(
+            tx, req.mfg.companyId, fullParent, fgQty, Math.max(parent.plannedQuantity, rolled.producedQuantity)
+          );
           await workflow.postStockIn(tx, {
             companyId: req.mfg.companyId,
             productId: parent.productId,
@@ -2072,10 +2050,12 @@ const workOrderAction = (action) =>
             createdBy: req.mfg.userId,
             reference: parent.orderNumber || parent.id,
             reason: 'Production Receipt',
-            notes: `Finished goods received against ${parent.orderNumber || parent.id}`,
+            fifo: { kind: 'finished', productionKey: parent.orderNumber || parent.id },
+            notes: `Finished goods received against ${parent.orderNumber || parent.id}. Cost basis: ${costBasis}.`,
             unitCost
           });
-          if (unitCost != null && Number.isFinite(unitCost) && unitCost > 0) {
+          if (unitCost != null && Number.isFinite(unitCost) && unitCost > 0 &&
+              !await tx.inventoryFifoCutover.findUnique({ where: { companyId: req.mfg.companyId } })) {
             await tx.product.update({
               where: { id: parent.productId },
               data: { costPrice: unitCost }
@@ -3356,7 +3336,35 @@ const filteredRequests = (type) =>
     });
   });
 
+const recordConversionCost = wrap(async (req, res) => {
+  const { companyId, userId } = req.mfg;
+  const amount = Number(req.body?.amount);
+  const reference = req.body?.sourceReference;
+  const postingDate = new Date(req.body?.postingDate || Date.now());
+  if (!Number.isFinite(amount) || amount <= 0 || typeof reference !== 'string' || !reference.trim() ||
+      !Number.isFinite(+postingDate)) {
+    return fail(res, 400, 'Provide a positive conversion cost, a posting date and its approved source reference.');
+  }
+  const posting = await prisma.$transaction(async (tx) => {
+    const { getFifoCutover, postConversion } = require('../warehouse/services/fifoPostingService');
+    await getFifoCutover(tx, companyId, { lock: true });
+    const order = await tx.manufacturingProductionOrder.findFirst({
+      where: { id: req.params.id, companyId },
+      select: { orderNumber: true, status: true },
+    });
+    if (!order || ['Draft', 'Completed', 'Closed', 'Cancelled'].includes(order.status)) {
+      throw Object.assign(new Error('Conversion costs require an active, unfinished production order.'), { statusCode: 409 });
+    }
+    return postConversion(tx, {
+      companyId, userId, postingDate, amount, sourceReference: reference.trim(),
+      productionKey: order.orderNumber, postingKey: `conversion:${req.params.id}:${reference.trim()}`,
+    });
+  });
+  return ok(res, { id: posting.id, amount: posting.result.amount });
+});
+
 module.exports = {
+  recordConversionCost,
   wrap,
   listResource,
   getResource,

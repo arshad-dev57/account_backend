@@ -21,6 +21,22 @@ function gatedTaxRate(rate, taxOn) {
   return Math.max(0, Number(rate) || 0);
 }
 
+/** Prefer explicit dueDate; else derive from payment terms (Net 30, Due on Receipt, etc.). */
+function resolveDueDateFromTerms(data) {
+  if (data?.dueDate) return new Date(data.dueDate);
+  const invoiceDate = data?.invoiceDate ? new Date(data.invoiceDate) : new Date();
+  const terms = String(data?.paymentTerms || 'Net 30').trim().toLowerCase();
+  let days = 30;
+  if (/due on receipt|cod|cash/.test(terms)) days = 0;
+  else {
+    const match = terms.match(/net\s*(\d+)/) || terms.match(/(\d+)\s*days?/);
+    if (match) days = Number(match[1]) || 30;
+  }
+  const due = new Date(invoiceDate);
+  due.setDate(due.getDate() + days);
+  return due;
+}
+
 /** When company tax is off, strip tax from already-built invoice lines. */
 function stripTaxFromLines(lines, taxOn) {
   if (taxOn) return lines;
@@ -1077,7 +1093,7 @@ class PurchaseInvoiceModel {
           grnNumber: linkedGrnNumbers,
           sourceSummary: linkedGrnNumbers,
           invoiceDate: new Date(data.invoiceDate || Date.now()),
-          dueDate: new Date(data.dueDate || Date.now() + 30 * 24 * 60 * 60 * 1000),
+          dueDate: resolveDueDateFromTerms(data),
           paymentTerms: data.paymentTerms || 'Net 30',
           subtotal: subtotal,
           discountTotal: totalDiscount,
@@ -1419,7 +1435,7 @@ class PurchaseInvoiceModel {
           grnNumber: collectGrnNumbers(linkedGrns) || null,
           sourceSummary,
           invoiceDate: new Date(data.invoiceDate || Date.now()),
-          dueDate: new Date(data.dueDate || Date.now() + 30 * 24 * 60 * 60 * 1000),
+          dueDate: resolveDueDateFromTerms(data),
           paymentTerms: data.paymentTerms || 'Net 30',
           subtotal,
           discountTotal: totalDiscount,
@@ -1633,7 +1649,7 @@ class PurchaseInvoiceModel {
             ...relatedGrns.map((g) => g.grnNumber),
           ].filter(Boolean).join(', '),
           invoiceDate: new Date(data.invoiceDate || Date.now()),
-          dueDate: new Date(data.dueDate || Date.now() + 30 * 24 * 60 * 60 * 1000),
+          dueDate: resolveDueDateFromTerms(data),
           paymentTerms: data.paymentTerms || 'Net 30',
           subtotal: subtotal,
           discountTotal: totalDiscount,
@@ -1802,7 +1818,7 @@ class PurchaseInvoiceModel {
           supplierInvoiceNo: trimOrNull(data.supplierInvoiceNo),
           sourceSummary: 'Manual invoice',
           invoiceDate: new Date(data.invoiceDate || Date.now()),
-          dueDate: new Date(data.dueDate || Date.now() + 30 * 24 * 60 * 60 * 1000),
+          dueDate: resolveDueDateFromTerms(data),
           paymentTerms: data.paymentTerms || supplier.paymentTerms || 'Net 30',
           subtotal,
           discountTotal: totalDiscount,
@@ -1869,11 +1885,12 @@ class PurchaseInvoiceModel {
       if (invoice.invoiceStatus === 'Posted') throw new Error('Invoice already posted');
       if (invoice.invoiceStatus === 'Cancelled') throw new Error('Cannot post cancelled invoice');
 
-      const inventoryAccount = await findOrCreateInventoryAccount(
-        tx,
-        invoice.companyId,
-        userId
-      );
+      const { getFifoCutover } = require('../services/fifoPostingService');
+      const cutover = await getFifoCutover(tx, invoice.companyId, { lock: true });
+      const baseJeAmount = snapshotFromDocument(invoice).baseAmountNumber;
+      const inventoryAccount = cutover
+        ? await require('../services/fifoPurchaseSettlement').settleFifoPurchaseInvoice(tx, cutover, invoice, userId, baseJeAmount)
+        : await findOrCreateInventoryAccount(tx, invoice.companyId, userId);
       const apAccount = await findOrCreateAPAccount(
         tx,
         invoice.companyId,
@@ -1889,7 +1906,6 @@ class PurchaseInvoiceModel {
       });
 
       const snap = snapshotFromDocument(invoice);
-      const baseJeAmount = snap.baseAmountNumber;
 
       const entryNumber = `JE-${Date.now()}-${Math.floor(Math.random() * 10000)}`;
 
@@ -2265,6 +2281,19 @@ class PurchaseInvoiceModel {
       if (invoice.invoiceStatus === 'Cancelled') throw new Error('Invoice already cancelled');
       if (invoice.invoiceStatus === 'Posted' && invoice.paidAmount > 0) {
         throw new Error('Cannot cancel invoice with payments');
+      }
+
+      const { getFifoCutover, postFifoEvent } = require('../services/fifoPostingService');
+      const cutover = await getFifoCutover(tx, invoice.companyId, { lock: true });
+      if (cutover && invoice.invoiceStatus === 'Posted') {
+        const settlement = await tx.inventoryFifoPosting.findUnique({
+          where: { companyId_postingKey: { companyId: invoice.companyId, postingKey: `grni-invoice:${invoice.id}` } },
+        });
+        if (!settlement) throw Object.assign(new Error('Legacy purchase invoice requires reconciliation before reversal.'), { statusCode: 409 });
+        await postFifoEvent(tx, cutover, {
+          postingKey: `grni-invoice-void:${invoice.id}`, postingDate: new Date(), userId,
+          input: { kind: 'reverseSettlement', sourceId: settlement.id, reference: invoice.invoiceNumber },
+        });
       }
 
       if (invoice.invoiceStatus === 'Posted') {

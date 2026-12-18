@@ -3137,6 +3137,8 @@ model StockMovement {
   location    Location?             @relation(fields: [locationId], references: [id])
   importBatch InventoryImportBatch? @relation(fields: [importBatchId], references: [id])
 
+  fifoPosting InventoryFifoPosting?
+
   @@unique([companyId, idempotencyKey])
   @@index([productId])
   @@index([type])
@@ -4264,6 +4266,8 @@ model JournalEntry {
   equityTransaction         EquityTransaction?         @relation("EquityTransactionJournal")
   importLandedCosts         ImportLandedCost[]
   importCustomsDutyPayments ImportCustomsDutyPayment[] @relation("ImportCustomsDutyPaymentJournal")
+
+  fifoRevision InventoryFifoRevision?
 
   @@index([entryNumber])
   @@index([date])
@@ -14523,4 +14527,52 @@ model ApptActivity {
 
   @@index([bookingId, createdAt])
   @@map("appt_activities")
+}
+
+model InventoryFifoCutover {
+  companyId         String                 @id @map("company_id")
+  startsAt          DateTime               @map("starts_at")
+  approvedBy        String                 @map("approved_by")
+  approvalReference String                 @map("approval_reference")
+  accounts          Json
+  openings          Json                   @default("[]")
+  createdAt         DateTime               @default(now()) @map("created_at")
+  postings          InventoryFifoPosting[]
+
+  @@map("inventory_fifo_cutovers")
+}
+
+model InventoryFifoPosting {
+  id          String                  @id @default(uuid())
+  companyId   String                  @map("company_id")
+  sequence    BigInt                  @unique @default(autoincrement())
+  postingDate DateTime                @map("posting_date")
+  movementId  String?                 @unique @map("movement_id")
+  postingKey  String                  @map("posting_key")
+  input       Json
+  result      Json?
+  cutover     InventoryFifoCutover    @relation(fields: [companyId], references: [companyId], onDelete: Restrict)
+  movement    StockMovement?          @relation(fields: [movementId], references: [id], onDelete: Restrict)
+  revisions   InventoryFifoRevision[] @relation("FifoPostingRevisions")
+  triggered   InventoryFifoRevision[] @relation("FifoPostingTriggers")
+
+  @@unique([companyId, postingKey])
+  @@index([companyId, postingDate, sequence])
+  @@map("inventory_fifo_postings")
+}
+
+model InventoryFifoRevision {
+  id             String               @id @default(uuid())
+  postingId      String               @map("posting_id")
+  triggerId      String               @map("trigger_id")
+  journalId      String?              @unique @map("journal_id")
+  previousResult Json?                @map("previous_result")
+  newResult      Json                 @map("new_result")
+  createdAt      DateTime             @default(now()) @map("created_at")
+  posting        InventoryFifoPosting @relation("FifoPostingRevisions", fields: [postingId], references: [id], onDelete: Restrict)
+  trigger        InventoryFifoPosting @relation("FifoPostingTriggers", fields: [triggerId], references: [id], onDelete: Restrict)
+  journal        JournalEntry?        @relation(fields: [journalId], references: [id], onDelete: Restrict)
+
+  @@index([postingId])
+  @@map("inventory_fifo_revisions")
 }

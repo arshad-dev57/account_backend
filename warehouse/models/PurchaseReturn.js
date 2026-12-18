@@ -4,10 +4,9 @@ const prisma = require('../../prisma/client');
 const BalanceCalculator = require('../../utils/balanceCalculator');
 const { getOrCreateCashAccount } = require('../../utils/cashAccountHelper');
 const { getOrCreateApAccount } = require('../../utils/apAccountHelper');
-const {
-  resolveLocationId,
-  adjustLocationStock,
-} = require('../services/locationService');
+const { resolveLocationId } = require('../services/locationService');
+const { postStockMovement } = require('../services/stockPostingService');
+const { roundTo } = require('../services/inventoryMath');
 const {
   snapshotFromDocument,
   buildCurrencyPersistFields,
@@ -136,6 +135,7 @@ async function getOrCreatePurchaseReturnsAccount(tx, companyId, userId) {
 }
 
 async function applyPurchaseReturnStockOut(tx, purchaseReturn, userId, companyId) {
+  const cutover = await require('../services/fifoPostingService').getFifoCutover(tx, companyId, { lock: true });
   let stockLocationId =
     purchaseReturn.goodsReceiving?.locationId ||
     purchaseReturn.purchaseInvoice?.locationId ||
@@ -157,19 +157,29 @@ async function applyPurchaseReturnStockOut(tx, purchaseReturn, userId, companyId
   );
 
   for (const item of purchaseReturn.items) {
-    const qty = Math.round(Number(item.returnQuantity) || 0);
+    const qty = roundTo(item.returnQuantity);
     if (qty <= 0) continue;
 
+    const key = `purchase-return:${purchaseReturn.id}:${item.id}`;
     const existingMovement = await tx.stockMovement.findFirst({
       where: {
         companyId,
-        reference: purchaseReturn.returnNumber,
-        productId: item.productId,
-        type: 'Purchase Return',
-        locationId: { not: null },
+        ...(cutover ? { idempotencyKey: key } : {
+          reference: purchaseReturn.returnNumber, productId: item.productId,
+          type: 'Purchase Return', locationId: { not: null },
+        }),
       },
     });
     if (existingMovement) continue;
+
+    const original = cutover && purchaseReturn.goodsReceiving?.id && item.goodsReceivingItemId
+      ? await tx.inventoryFifoPosting.findUnique({
+        where: { companyId_postingKey: { companyId, postingKey: `grn:${purchaseReturn.goodsReceiving.id}:${item.goodsReceivingItemId}` } },
+      })
+      : null;
+    if (cutover && !original) {
+      throw Object.assign(new Error('Purchase return requires its original costed goods-receipt line.'), { statusCode: 409 });
+    }
 
     const product = await tx.product.findFirst({
       where: { id: item.productId, companyId },
@@ -178,43 +188,34 @@ async function applyPurchaseReturnStockOut(tx, purchaseReturn, userId, companyId
       throw new Error(`Product not found for return line "${item.productName}"`);
     }
 
-    const adj = await adjustLocationStock(tx, {
-      companyId,
+    await postStockMovement(tx, {
       productId: item.productId,
-      locationId,
-      delta: -qty,
-      checkAvailable: true,
       productName: item.productName,
-    });
-
-    await tx.stockMovement.create({
-      data: {
-        productId: item.productId,
-        productName: item.productName,
-        type: 'Purchase Return',
-        quantity: qty,
-        previousStock: adj.previousLocationStock,
-        newStock: adj.newLocationStock,
-        stockType: 'bulk',
-        reason: `Purchase Return #${purchaseReturn.returnNumber}${
-          purchaseReturn.grnNumber ? ` — GRN ${purchaseReturn.grnNumber}` : ''
-        }`,
-        supplierId: purchaseReturn.supplierId,
-        supplierName: purchaseReturn.supplierName,
-        reference: purchaseReturn.returnNumber,
-        status: 'Completed',
-        notes: `Returned ${qty} ${item.productName} - ${purchaseReturn.returnReason}`,
-        createdBy: userId,
-        companyId,
-        locationId,
-      },
+      type: 'Purchase Return',
+      movementType: 'PURCHASE_RETURN',
+      idempotencyKey: key,
+      ...(original ? { fifo: { kind: 'reverseReceipt', sourceId: original.id }, reversalOfId: original.movementId } : {}),
+      delta: -qty,
+      uom: product.stockUnitName,
+      stockOptions: { checkAvailable: true },
+      stockType: 'bulk',
+      reason: `Purchase Return #${purchaseReturn.returnNumber}${
+        purchaseReturn.grnNumber ? ` — GRN ${purchaseReturn.grnNumber}` : ''
+      }`,
+      supplierId: purchaseReturn.supplierId,
+      supplierName: purchaseReturn.supplierName,
+      reference: purchaseReturn.returnNumber,
+      notes: `Returned ${qty} ${item.productName} - ${purchaseReturn.returnReason}`,
+      createdBy: userId,
+      companyId,
+      locationId: original?.input.locationId || locationId,
     });
   }
 }
 
 async function returnLocationStockApplied(tx, companyId, purchaseReturn) {
   const itemsWithQty = purchaseReturn.items.filter(
-    (item) => Math.round(Number(item.returnQuantity) || 0) > 0
+    (item) => roundTo(item.returnQuantity) > 0
   );
   if (itemsWithQty.length === 0) return true;
 
@@ -880,6 +881,7 @@ class PurchaseReturnModel {
         throw new Error('Purchase return is cancelled');
       }
 
+      const cutover = await require('../services/fifoPostingService').getFifoCutover(tx, companyId, { lock: true });
       const stockAlreadyApplied = await returnLocationStockApplied(
         tx,
         companyId,
@@ -923,15 +925,29 @@ class PurchaseReturnModel {
         String(invoice.invoiceStatus || '').toLowerCase() === 'paid'
       );
 
+      if (cutover && !stockAlreadyApplied) {
+        await applyPurchaseReturnStockOut(tx, purchaseReturn, userId, companyId);
+      }
+      if (cutover && isPostedInvoice) {
+        const settlement = await tx.inventoryFifoPosting.findUnique({
+          where: { companyId_postingKey: { companyId, postingKey: `grni-invoice:${invoice.id}` } },
+        });
+        const posted = await tx.stockMovement.aggregate({
+          where: { companyId, reference: purchaseReturn.returnNumber, movementType: 'PURCHASE_RETURN' },
+          _sum: { totalValue: true },
+        });
+        if (!settlement || roundTo(posted._sum.totalValue ?? 0, 2) !== roundTo(baseJeAmount, 2)) {
+          throw Object.assign(new Error('Purchase return requires a reconciled invoice and matching GRNI reversal amount.'), { statusCode: 409 });
+        }
+      }
+
       let createdJournalEntryId = null;
 
       // ─── Resolve GL accounts & Journal Entry (Only if Invoice exists and is posted) ──────
       if (isPostedInvoice) {
-        const inventoryAccount = await findOrCreateInventoryAccount(
-          tx,
-          companyId,
-          userId
-        );
+        const inventoryAccount = cutover
+          ? await tx.chartOfAccount.findFirstOrThrow({ where: { companyId, id: cutover.accounts.grni, isActive: true } })
+          : await findOrCreateInventoryAccount(tx, companyId, userId);
         const cashAccount = await getOrCreateCashAccount(userId, companyId, tx);
         const apAccount = await findOrCreateAPAccount(tx, companyId, userId);
 
@@ -979,7 +995,7 @@ class PurchaseReturnModel {
 
       // ─── Update Purchase Return Status ────────────────────────
       const updatedReturn = await tx.purchaseReturn.update({
-        where: { id },
+        where: { id, status: purchaseReturn.status },
         data: {
           status: 'Processed',
           ...(createdJournalEntryId ? { journalEntryId: createdJournalEntryId } : {}),
@@ -1009,7 +1025,7 @@ class PurchaseReturnModel {
       });
 
       // ─── Update Inventory Stock (location-aware, same as GRN confirm) ──
-      if (!stockAlreadyApplied) {
+      if (!cutover && !stockAlreadyApplied) {
         await applyPurchaseReturnStockOut(tx, purchaseReturn, userId, companyId);
       }
 
@@ -1226,7 +1242,7 @@ class PurchaseReturnModel {
 
     const enriched = list.map((r) => {
       const itemsWithQty = (r.items || []).filter(
-        (item) => Math.round(Number(item.returnQuantity) || 0) > 0
+        (item) => roundTo(item.returnQuantity) > 0
       ).length;
       const stockApplied =
         itemsWithQty === 0 ||

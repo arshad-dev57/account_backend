@@ -6,6 +6,7 @@ const { protectOnly } = require('../../middleware/authMiddleware');
 const {
   createDelivery,
   confirmDelivery,
+  cancelFifoDelivery,
   getDeliveryById,
   getDeliveryByNumber,
   getDeliveriesByOrder,
@@ -48,6 +49,7 @@ router.get('/number/:deliveryNumber', getDeliveryByNumber);
 
 // Confirm delivery
 router.post('/:id/confirm', confirmDelivery);
+router.post('/:id/cancel', cancelFifoDelivery);
 
 // Get delivery by ID
 router.get('/:id', getDeliveryById);

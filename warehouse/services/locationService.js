@@ -394,8 +394,16 @@ async function adjustLocationStock(
     checkAvailable = false,
     productName,
     allowNegative = false,
+    absorbLegacyStock = true,
+    fifoAuthorized = false,
   }
 ) {
+  if (!fifoAuthorized && companyId && tx.inventoryFifoCutover &&
+      await tx.inventoryFifoCutover.findUnique({ where: { companyId }, select: { companyId: true } })) {
+    throw Object.assign(new Error('Use the shared FIFO posting flow for this stock operation.'), {
+      statusCode: 409, code: 'FIFO_POSTING_REQUIRED',
+    });
+  }
   if (!locationId) {
     return adjustUnscopedStock(tx, {
       companyId,
@@ -412,7 +420,7 @@ async function adjustLocationStock(
     productId,
     locationId,
   });
-  await absorbUnallocatedStock(tx, { productId, locationId });
+  if (absorbLegacyStock) await absorbUnallocatedStock(tx, { productId, locationId });
   const stock = await tx.productStock.findUnique({
     where: { productId_locationId: { productId, locationId } },
   });
@@ -466,6 +474,7 @@ async function adjustLocationStock(
       where: {
         id: stock.id,
         currentStock: previousLocationStock,
+        reservedStock: stock.reservedStock,
       },
       data: {
         currentStock: newLocationStock,
