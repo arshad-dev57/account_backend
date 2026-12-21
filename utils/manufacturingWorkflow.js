@@ -210,6 +210,17 @@ function normalizeDamageFields(component = {}) {
   };
 }
 
+function processLossMultiplier(percentage) {
+  const pct = Number(percentage) || 0;
+  if (!(pct > 0) || pct >= 100) return 1;
+  return 100 / (100 - pct);
+}
+
+function processLossOptions(bomOrPct) {
+  const pct = bomOrPct && typeof bomOrPct === 'object' ? bomOrPct.processLossPercentage : bomOrPct;
+  return { processLossMultiplier: processLossMultiplier(pct) };
+}
+
 function componentPerUnit(component, bomQuantity = 1, options = {}) {
   const applyDamage = options.applyDamage !== false;
   const loss = Number(options.processLossMultiplier);
@@ -859,6 +870,8 @@ module.exports = {
   damageSpec,
   assertComponentDamage,
   normalizeDamageFields,
+  processLossMultiplier,
+  processLossOptions,
   componentPerUnit,
   componentRequirement,
   requiredComponentQty,

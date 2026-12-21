@@ -114,7 +114,7 @@ const LINK_TARGETS = {
   product: {
     model: 'product',
     column: 'name',
-    extraCols: ['sku', 'stockUnitName', 'costPrice'],
+    extraCols: ['sku', 'stockUnitName', 'costPrice', 'averageCost', 'lastPurchasePrice'],
     compose: (row) => (row.sku ? `${row.name} (${row.sku})` : row.name)
   },
   bom: {
@@ -321,6 +321,262 @@ async function resolveProductName(companyId, productId) {
   return product.name;
 }
 
+function money4(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return 0;
+  return Math.round(n * 10000) / 10000;
+}
+
+function bomCache() {
+  return { products: new Map(), boms: new Map(), workstations: new Map(), workstationTypes: new Map(), priceLists: new Map() };
+}
+
+async function cachedProduct(companyId, productId, cache) {
+  const id = String(productId || '');
+  if (!id) return null;
+  if (cache.products.has(id)) return cache.products.get(id);
+  const product = await prisma.product.findFirst({
+    where: { id, companyId },
+    select: {
+      id: true,
+      name: true,
+      sku: true,
+      stockUnitName: true,
+      costPrice: true,
+      averageCost: true,
+      lastPurchasePrice: true
+    }
+  });
+  cache.products.set(id, product);
+  return product;
+}
+
+async function priceListRate(companyId, buyingPriceList, productId, cache) {
+  const key = String(buyingPriceList || '').trim();
+  if (!key || !productId) return 0;
+  if (!cache.priceLists.has(key)) {
+    const list = await prisma.tradingPriceList.findFirst({
+      where: {
+        companyId,
+        isActive: true,
+        OR: [{ name: key }, { code: key }, { id: key }]
+      },
+      select: { id: true }
+    });
+    cache.priceLists.set(key, list);
+  }
+  const list = cache.priceLists.get(key);
+  if (!list) return 0;
+  const item = await prisma.tradingPriceListItem.findFirst({
+    where: { priceListId: list.id, productId: String(productId) },
+    orderBy: { minQty: 'asc' },
+    select: { unitPrice: true }
+  });
+  return Number(item?.unitPrice || 0);
+}
+
+async function componentRate(companyId, bom, component, cache) {
+  const posted = Number(component.rate) || 0;
+  const product = await cachedProduct(companyId, component.componentId, cache);
+  const source = String(bom.rmCostAsPer || 'Valuation Rate');
+  let sourced = 0;
+  if (source === 'Last Purchase Rate') sourced = Number(product?.lastPurchasePrice || 0);
+  else if (source === 'Price List') sourced = await priceListRate(companyId, bom.buyingPriceList, component.componentId, cache);
+  else sourced = Number(product?.averageCost || product?.costPrice || 0);
+  if (!(sourced > 0)) sourced = Number(product?.costPrice || 0);
+  if (bom.refreshRates) return sourced || posted;
+  return posted || sourced;
+}
+
+async function workstationRate(companyId, operation, cache) {
+  const workstationId = String(operation.workstation || '');
+  const typeId = String(operation.workstationType || '');
+  let workstation = null;
+  if (workstationId) {
+    if (!cache.workstations.has(workstationId)) {
+      cache.workstations.set(
+        workstationId,
+        await prisma.manufacturingWorkCenter.findFirst({
+          where: { id: workstationId, companyId },
+          select: { id: true, costPerHour: true, workstationTypeId: true }
+        })
+      );
+    }
+    workstation = cache.workstations.get(workstationId);
+  }
+  const resolvedTypeId = typeId || workstation?.workstationTypeId || '';
+  let type = null;
+  if (resolvedTypeId) {
+    if (!cache.workstationTypes.has(resolvedTypeId)) {
+      cache.workstationTypes.set(
+        resolvedTypeId,
+        await prisma.manufacturingWorkstationType.findFirst({
+          where: { id: resolvedTypeId, companyId },
+          select: { id: true, hourRate: true }
+        })
+      );
+    }
+    type = cache.workstationTypes.get(resolvedTypeId);
+  }
+  return Number(workstation?.costPerHour || 0) || Number(type?.hourRate || 0);
+}
+
+async function defaultBomForProduct(companyId, productId, cache) {
+  const id = String(productId || '');
+  if (!id) return null;
+  if (cache.boms.has(`product:${id}`)) return cache.boms.get(`product:${id}`);
+  const bom = await prisma.manufacturingBOM.findFirst({
+    where: { companyId, productId: id, status: { in: ['Active', 'Draft'] } },
+    include: { components: true },
+    orderBy: [{ isDefault: 'desc' }, { status: 'asc' }, { updatedAt: 'desc' }]
+  });
+  cache.boms.set(`product:${id}`, bom);
+  if (bom) cache.boms.set(bom.id, bom);
+  return bom;
+}
+
+async function bomById(companyId, bomId, cache) {
+  const id = String(bomId || '');
+  if (!id) return null;
+  if (cache.boms.has(id)) return cache.boms.get(id);
+  const bom = await prisma.manufacturingBOM.findFirst({
+    where: { id, companyId },
+    include: { components: true }
+  });
+  cache.boms.set(id, bom);
+  return bom;
+}
+
+async function explodeBomComponents(companyId, bom, components, qty, cache, visited, lines) {
+  const bomQty = Number(bom.quantity || 1) || 1;
+  const loss = workflow.processLossOptions(bom);
+  for (const component of components || []) {
+    if (!component.componentId) continue;
+    const req = workflow.componentRequirement(component, qty, bomQty, loss);
+    const child =
+      component.doNotExplode
+        ? null
+        : component.bomNo
+          ? await bomById(companyId, component.bomNo, cache)
+          : await defaultBomForProduct(companyId, component.componentId, cache);
+    const canExplode =
+      child &&
+      child.id !== bom.id &&
+      !visited.has(child.id) &&
+      Array.isArray(child.components) &&
+      child.components.length;
+    if (canExplode) {
+      visited.add(child.id);
+      const childQty = req.totalQuantity;
+      await explodeBomComponents(companyId, child, child.components, childQty, cache, visited, lines);
+      visited.delete(child.id);
+      continue;
+    }
+    const product = await cachedProduct(companyId, component.componentId, cache);
+    const rate = Number(component.rate) || 0;
+    lines.push({
+      itemCode: product?.sku || component.componentId,
+      itemName: component.componentName || product?.name || '',
+      qty: req.totalQuantity,
+      uom: component.unitOfMeasure || product?.stockUnitName || 'Nos',
+      rate,
+      amount: money4(req.totalQuantity * rate)
+    });
+  }
+}
+
+async function applyBomCosting(bom, components, companyId, options = {}) {
+  const cache = options.cache || bomCache();
+  const next = { ...bom, refreshRates: Boolean(options.refreshRates) };
+  const bomQty = Number(next.quantity || 1) || 1;
+  const loss = workflow.processLossOptions(next);
+  if (next.productId && !next.uom) {
+    const product = await cachedProduct(companyId, next.productId, cache);
+    if (product?.stockUnitName) next.uom = product.stockUnitName;
+  }
+
+  let operations = Array.isArray(next.operations) ? next.operations : [];
+  if (next.withOperations && next.routingId && !operations.length) {
+    const routing = await prisma.manufacturingRouting.findFirst({
+      where: { id: String(next.routingId), companyId },
+      include: { operations: true }
+    });
+    operations = (routing?.operations || []).map((op) => ({
+      operation: op.operationName,
+      sequenceId: op.sequence,
+      workstation: op.workCenterId,
+      timeInMins: Number(op.setupTime || 0) + Number(op.runTime || 0) * bomQty
+    }));
+  }
+
+  const pricedComponents = [];
+  for (const component of components || []) {
+    if (!component.componentId) continue;
+    const product = await cachedProduct(companyId, component.componentId, cache);
+    const rate = await componentRate(companyId, next, component, cache);
+    const req = workflow.componentRequirement(component, bomQty, bomQty, loss);
+    pricedComponents.push({
+      ...component,
+      componentName: component.componentName || product?.name || '',
+      unitOfMeasure: component.unitOfMeasure || product?.stockUnitName || 'Nos',
+      rate,
+      estimatedCost: money4(req.totalQuantity * rate)
+    });
+  }
+
+  const pricedOperations = [];
+  for (const operation of operations) {
+    const hourRate = await workstationRate(companyId, operation, cache);
+    const mins = Number(operation.timeInMins || 0);
+    pricedOperations.push({
+      ...operation,
+      hourRate,
+      operatingCost: money4((mins / 60) * hourRate)
+    });
+  }
+
+  const secondaryItems = (Array.isArray(next.secondaryItems) ? next.secondaryItems : []).map((row) => {
+    const qty = Number(row.qty ?? row.quantity ?? 0) || 0;
+    const rate = Number(row.rate || 0) || 0;
+    return { ...row, qty, rate, amount: money4(qty * rate) };
+  });
+
+  const rawMaterialCost = money4(pricedComponents.reduce((sum, row) => sum + Number(row.estimatedCost || 0), 0));
+  let operatingCost = money4(pricedOperations.reduce((sum, row) => sum + Number(row.operatingCost || 0), 0));
+  if (next.fgBasedOperatingCost) operatingCost = money4(next.operatingCostPerBomQuantity);
+  const secondaryItemsCost = money4(secondaryItems.reduce((sum, row) => sum + Number(row.amount || 0), 0));
+  const totalEstimatedCost = money4(Math.max(0, rawMaterialCost + operatingCost - secondaryItemsCost));
+  const costAllocationPer = 100;
+  const costAllocation = totalEstimatedCost;
+  const processLossQty = money4(bomQty * ((Number(next.processLossPercentage) || 0) / 100));
+
+  const explodedItems = [];
+  await explodeBomComponents(
+    companyId,
+    { ...next, quantity: bomQty },
+    pricedComponents,
+    bomQty,
+    cache,
+    new Set(next.id ? [next.id] : []),
+    explodedItems
+  );
+
+  return {
+    ...next,
+    operations: pricedOperations,
+    secondaryItems,
+    components: pricedComponents,
+    rawMaterialCost,
+    operatingCost,
+    secondaryItemsCost,
+    totalEstimatedCost,
+    costAllocationPer,
+    costAllocation,
+    processLossQty,
+    explodedItems
+  };
+}
+
 async function validateAndBuild(def, body, companyId, currentId) {
   const data = {};
   const errors = [];
@@ -431,8 +687,9 @@ async function validateAndBuild(def, body, companyId, currentId) {
         });
         if (bom?.components?.length) {
           const qty = Number(data.plannedQuantity || wo.plannedQuantity || 1);
+          const loss = workflow.processLossOptions(bom);
           data.items = bom.components.map((c) => {
-            const req = workflow.componentRequirement(c, qty, bom.quantity || 1);
+            const req = workflow.componentRequirement(c, qty, bom.quantity || 1, loss);
             return {
               itemCode: c.componentId,
               itemName: c.componentName,
@@ -502,7 +759,25 @@ async function validateAndBuild(def, body, companyId, currentId) {
     childPayload[tableName] = mapped;
   }
 
-  if (def.children?.components && childPayload.components) {
+  if (def.model === 'manufacturingBOM') {
+    const costed = await applyBomCosting(
+      { ...body, ...data, id: currentId || body?.id },
+      childPayload.components || [],
+      companyId
+    );
+    childPayload.components = costed.components;
+    data.uom = costed.uom || data.uom;
+    data.operations = costed.operations;
+    data.secondaryItems = costed.secondaryItems;
+    data.rawMaterialCost = costed.rawMaterialCost;
+    data.operatingCost = costed.operatingCost;
+    data.secondaryItemsCost = costed.secondaryItemsCost;
+    data.totalEstimatedCost = costed.totalEstimatedCost;
+    data.costAllocationPer = costed.costAllocationPer;
+    data.costAllocation = costed.costAllocation;
+    data.processLossQty = costed.processLossQty;
+    data.explodedItems = costed.explodedItems;
+  } else if (def.children?.components && childPayload.components) {
     const bomQty = Number(data.quantity || 1) || 1;
     childPayload.components = childPayload.components.map((c) => {
       const req = workflow.componentRequirement(c, bomQty, bomQty);
@@ -510,28 +785,6 @@ async function validateAndBuild(def, body, companyId, currentId) {
       const estimatedCost = Math.round(req.totalQuantity * rate * 10000) / 10000;
       return { ...c, estimatedCost: estimatedCost || c.estimatedCost };
     });
-    const raw = childPayload.components.reduce((s, c) => s + Number(c.estimatedCost || 0), 0);
-    data.rawMaterialCost = raw;
-    data.totalEstimatedCost = raw + Number(data.operatingCost || 0);
-  }
-  // Secondary items are JSON on BOM — keep amount = qty × rate and roll up cost
-  if (Array.isArray(data.secondaryItems)) {
-    data.secondaryItems = data.secondaryItems.map((row) => {
-      const qty = Number(row.qty ?? row.quantity ?? row.stockQty ?? 0) || 0;
-      const rate = Number(row.rate ?? 0) || 0;
-      const amount = Number(row.amount) || Math.round(qty * rate * 10000) / 10000;
-      return { ...row, qty, rate, amount };
-    });
-    // secondaryItemsCost exists on BOM only — never write it onto Job Card / other models.
-    if (modelHasColumn(def.model, 'secondaryItemsCost')) {
-      data.secondaryItemsCost = data.secondaryItems.reduce((s, row) => s + Number(row.amount || 0), 0);
-      if (data.rawMaterialCost !== undefined) {
-        data.totalEstimatedCost =
-          Number(data.rawMaterialCost || 0) +
-          Number(data.operatingCost || 0) +
-          Number(data.secondaryItemsCost || 0);
-      }
-    }
   }
   if (def.children?.operations && childPayload.operations) {
     data.totalEstimatedTime = childPayload.operations.reduce(
@@ -539,14 +792,6 @@ async function validateAndBuild(def, body, companyId, currentId) {
       0
     );
     data.totalEstimatedCost = childPayload.operations.reduce((s, o) => s + Number(o.estimatedCost || 0), 0);
-  }
-
-  if (Array.isArray(data.operations) && modelHasColumn(def.model, 'operatingCost')) {
-    const opCost = data.operations.reduce((s, o) => s + Number(o.operatingCost || 0), 0);
-    data.operatingCost = opCost;
-    if (data.rawMaterialCost !== undefined) {
-      data.totalEstimatedCost = Number(data.rawMaterialCost || 0) + opCost;
-    }
   }
 
   if (modelHasColumn(def.model, 'processLossQty') && data.processLossPercentage !== undefined && data.quantity !== undefined) {
@@ -801,7 +1046,7 @@ async function attachWorkOrderMaterials(rows, companyId) {
     const source = reservations.length
       ? reservations
       : components.map((c) => {
-          const req = workflow.componentRequirement(c, planned, bomQty);
+          const req = workflow.componentRequirement(c, planned, bomQty, workflow.processLossOptions(row.bom));
           return {
             componentId: c.componentId,
             componentName: c.componentName,
@@ -873,11 +1118,25 @@ async function decorate(def, rows, companyId) {
   }
   if (def.model === 'manufacturingBOM') {
     // Match ERPNext: Is Active stays checked for Draft + Active; clear only when Obsolete.
+    const cache = bomCache();
     for (const row of out) {
       row.isActive = String(row.status || '') !== 'Obsolete';
-      const bomQty = Number(row.quantity || 1) || 1;
-      row.components = (row.components || []).map((c) => {
-        const per = workflow.componentPerUnit(c, bomQty);
+      const costed = await applyBomCosting(row, row.components || [], companyId, { cache });
+      const bomQty = Number(costed.quantity || 1) || 1;
+      const loss = workflow.processLossOptions(costed);
+      row.uom = costed.uom || row.uom;
+      row.operations = costed.operations;
+      row.secondaryItems = costed.secondaryItems;
+      row.rawMaterialCost = costed.rawMaterialCost;
+      row.operatingCost = costed.operatingCost;
+      row.secondaryItemsCost = costed.secondaryItemsCost;
+      row.totalEstimatedCost = costed.totalEstimatedCost;
+      row.costAllocationPer = costed.costAllocationPer;
+      row.costAllocation = costed.costAllocation;
+      row.processLossQty = costed.processLossQty;
+      row.explodedItems = costed.explodedItems;
+      row.components = costed.components.map((c) => {
+        const per = workflow.componentPerUnit(c, bomQty, loss);
         return {
           ...c,
           expectedDamageMode:
@@ -1511,6 +1770,47 @@ async function runAction(resource, id, key, req, body = {}) {
 async function runButton(resource, id, key, req, body = {}) {
   if (resource === 'work-order') {
     return runWorkOrderButton(id, key, req, body);
+  }
+  if (resource === 'bom' && key === 'update-cost') {
+    const companyId = req.user.companyId;
+    const existing = await prisma.manufacturingBOM.findFirst({
+      where: { id: String(id), companyId },
+      include: { components: true }
+    });
+    if (!existing) throw new HttpError(404, 'BOM not found');
+    const costed = await applyBomCosting(existing, existing.components || [], companyId, { refreshRates: true });
+    await prisma.$transaction(async (tx) => {
+      await tx.manufacturingBOM.update({
+        where: { id: existing.id },
+        data: {
+          uom: costed.uom || existing.uom,
+          operations: costed.operations,
+          secondaryItems: costed.secondaryItems,
+          rawMaterialCost: costed.rawMaterialCost,
+          operatingCost: costed.operatingCost,
+          secondaryItemsCost: costed.secondaryItemsCost,
+          totalEstimatedCost: costed.totalEstimatedCost,
+          costAllocationPer: costed.costAllocationPer,
+          costAllocation: costed.costAllocation,
+          processLossQty: costed.processLossQty,
+          explodedItems: costed.explodedItems,
+          updatedBy: userIdOf(req) || undefined
+        }
+      });
+      for (const component of costed.components) {
+        if (!component.id) continue;
+        await tx.manufacturingBOMComponent.update({
+          where: { id: component.id },
+          data: {
+            componentName: component.componentName,
+            unitOfMeasure: component.unitOfMeasure,
+            rate: component.rate,
+            estimatedCost: component.estimatedCost
+          }
+        });
+      }
+    });
+    return get('bom', id, req).then((result) => result.row);
   }
   throw new HttpError(400, 'No buttons configured');
 }

@@ -14,6 +14,7 @@ const workflow = require('../utils/manufacturingWorkflow');
 
 const DRAFT_ACTIVE = [
   { key: 'submit', label: 'Submit', from: ['Draft'], to: 'Active', action: 'edit' },
+  { key: 'cancel', label: 'Cancel', from: ['Active'], to: 'Draft', action: 'edit' },
   { key: 'obsolete', label: 'Mark Obsolete', from: ['Active'], to: 'Obsolete', action: 'edit' }
 ];
 
@@ -104,6 +105,7 @@ const registry = {
     unique: ['bomNumber'],
     statuses: ['Draft', 'Active', 'Obsolete'],
     actions: DRAFT_ACTIVE,
+    buttons: [{ key: 'update-cost', label: 'Update Cost', from: ['Draft', 'Active'] }],
     columns: ['bomNumber', 'productName', 'quantity', 'status', 'totalEstimatedCost', 'isDefault'],
     search: ['bomNumber', 'productName'],
     include: { components: true },
@@ -143,7 +145,7 @@ const registry = {
             componentId: row.componentId,
             componentName: row.componentName || '',
             quantity,
-            unitOfMeasure,
+            unitOfMeasure: unitOfMeasure || 'Nos',
             rate,
             estimatedCost,
             bomNo: row.bomNo || null,
@@ -268,7 +270,9 @@ const registry = {
           { n: 'bomNo', l: 'Output Item BOM', t: 'link', o: 'bom' },
           { n: 'workstationType', l: 'Workstation Type', t: 'link', o: 'workstation-type' },
           { n: 'workstation', l: 'Workstation', t: 'link', o: 'workstation' },
-          { n: 'timeInMins', l: 'Operation Time', t: 'float', r: true, d: 0 }
+          { n: 'timeInMins', l: 'Operation Time', t: 'float', r: true, d: 0 },
+          { n: 'hourRate', l: 'Hour Rate', t: 'currency', d: 0, ro: true },
+          { n: 'operatingCost', l: 'Operating Cost', t: 'currency', d: 0, ro: true }
         ]
       },
       {
@@ -280,18 +284,6 @@ const registry = {
         rows: [
           { n: 'componentId', l: 'Item Code', t: 'link', o: 'product', r: true },
           { n: 'quantity', l: 'Qty', t: 'float', r: true, d: 0 },
-          { n: 'normalQtyPerUnit', l: 'Normal / Unit', t: 'float', d: 0, ro: true },
-          {
-            n: 'expectedDamageMode',
-            l: 'Expected Damage',
-            t: 'select',
-            o: ['none', 'qty', 'percent'],
-            d: 'none'
-          },
-          { n: 'expectedDamageQty', l: 'Damage Qty / Unit', t: 'float', d: 0 },
-          { n: 'scrapPercentage', l: 'Damage %', t: 'float', d: 0 },
-          { n: 'expectedDamagePerUnit', l: 'Expected Damage / Unit', t: 'float', d: 0, ro: true },
-          { n: 'totalIssuePerUnit', l: 'Total Issue / Unit', t: 'float', d: 0, ro: true },
           {
             n: 'unitOfMeasure',
             l: 'UOM',
@@ -308,7 +300,19 @@ const registry = {
             r: true,
             fetchFrom: 'componentId.costPrice'
           },
-          { n: 'estimatedCost', l: 'Amount', t: 'currency', d: 0, ro: true }
+          { n: 'estimatedCost', l: 'Amount', t: 'currency', d: 0, ro: true },
+          { n: 'normalQtyPerUnit', l: 'Normal / Unit', t: 'float', d: 0, ro: true },
+          {
+            n: 'expectedDamageMode',
+            l: 'Expected Damage',
+            t: 'select',
+            o: ['none', 'qty', 'percent'],
+            d: 'none'
+          },
+          { n: 'expectedDamageQty', l: 'Damage Qty / Unit', t: 'float', d: 0 },
+          { n: 'scrapPercentage', l: 'Damage %', t: 'float', d: 0 },
+          { n: 'expectedDamagePerUnit', l: 'Expected Damage / Unit', t: 'float', d: 0, ro: true },
+          { n: 'totalIssuePerUnit', l: 'Total Issue / Unit', t: 'float', d: 0, ro: true }
         ]
       },
       {
