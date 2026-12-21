@@ -3,6 +3,7 @@
 const { randomUUID } = require('crypto');
 const prisma = require('../prisma/client');
 const { registry } = require('./mfgDocumentRegistry');
+const workflow = require('../utils/manufacturingWorkflow');
 
 class HttpError extends Error {
   constructor(status, message, extra) {
@@ -431,15 +432,17 @@ async function validateAndBuild(def, body, companyId, currentId) {
         if (bom?.components?.length) {
           const qty = Number(data.plannedQuantity || wo.plannedQuantity || 1);
           data.items = bom.components.map((c) => {
-            const base = Number(c.quantity || 0) * qty;
-            const scrap = 1 + Number(c.scrapPercentage || 0) / 100;
+            const req = workflow.componentRequirement(c, qty, bom.quantity || 1);
             return {
               itemCode: c.componentId,
               itemName: c.componentName,
               sourceWarehouse: wo.sourceWarehouseId || null,
-              requiredQty: base * scrap,
+              requiredQty: req.totalQuantity,
+              normalQty: req.normalQuantity,
+              expectedDamageQty: req.expectedDamageQuantity,
               transferredQty: 0,
-              consumedQty: 0
+              consumedQty: 0,
+              damagedQty: 0
             };
           });
           if (!data.qualityInspectionTemplate) {
@@ -478,6 +481,7 @@ async function validateAndBuild(def, body, companyId, currentId) {
     const childDef = def.children[tableName];
     const mapped = [];
     for (const row of rows) {
+      if (tableName === 'components' && !row.componentId) continue;
       if (row.componentId && !row.componentName) {
         row.componentName = await resolveProductName(companyId, row.componentId);
       }
@@ -489,12 +493,23 @@ async function validateAndBuild(def, body, companyId, currentId) {
         if (!found) throw new HttpError(400, `${rf.l}: "${row[rf.n]}" was not found`);
         row[rf.n] = found.id;
       }
-      mapped.push(childDef.mapRow(row));
+      try {
+        mapped.push(childDef.mapRow(row));
+      } catch (error) {
+        throw new HttpError(error.status || 400, error.message);
+      }
     }
     childPayload[tableName] = mapped;
   }
 
   if (def.children?.components && childPayload.components) {
+    const bomQty = Number(data.quantity || 1) || 1;
+    childPayload.components = childPayload.components.map((c) => {
+      const req = workflow.componentRequirement(c, bomQty, bomQty);
+      const rate = Number(c.rate) || 0;
+      const estimatedCost = Math.round(req.totalQuantity * rate * 10000) / 10000;
+      return { ...c, estimatedCost: estimatedCost || c.estimatedCost };
+    });
     const raw = childPayload.components.reduce((s, c) => s + Number(c.estimatedCost || 0), 0);
     data.rawMaterialCost = raw;
     data.totalEstimatedCost = raw + Number(data.operatingCost || 0);
@@ -669,16 +684,36 @@ async function syncJobCardQualityInspections(rows, companyId) {
 async function syncJobCardTransfersFromIssues(rows, companyId) {
   const woIds = [...new Set(rows.map((r) => r.productionOrderId).filter(Boolean))];
   if (!woIds.length) return;
-  const issues = await prisma.manufacturingMaterialIssue.findMany({
-    where: { companyId, productionOrderId: { in: woIds } },
-    select: {
-      productionOrderId: true,
-      componentId: true,
-      issuedQuantity: true,
-      unitOfMeasure: true,
-      componentName: true
-    }
-  });
+  const [issues, reservations] = await Promise.all([
+    prisma.manufacturingMaterialIssue.findMany({
+      where: { companyId, productionOrderId: { in: woIds } },
+      select: {
+        productionOrderId: true,
+        componentId: true,
+        issuedQuantity: true,
+        unitOfMeasure: true,
+        componentName: true
+      }
+    }),
+    prisma.manufacturingMaterialReservation.findMany({
+      where: { companyId, productionOrderId: { in: woIds } },
+      select: {
+        productionOrderId: true,
+        componentId: true,
+        requiredQuantity: true,
+        normalQuantity: true,
+        expectedDamageQuantity: true,
+        actualConsumedQuantity: true,
+        actualDamagedQuantity: true,
+        usageRecorded: true
+      }
+    })
+  ]);
+  const usageByOrder = new Map();
+  for (const reservation of reservations) {
+    if (!usageByOrder.has(reservation.productionOrderId)) usageByOrder.set(reservation.productionOrderId, new Map());
+    usageByOrder.get(reservation.productionOrderId).set(reservation.componentId, reservation);
+  }
   const productIds = [...new Set(issues.map((i) => i.componentId).filter(Boolean))];
   const products = productIds.length
     ? await prisma.product.findMany({
@@ -702,7 +737,8 @@ async function syncJobCardTransfersFromIssues(rows, companyId) {
   }
   for (const row of rows) {
     const issued = byOrder.get(row.productionOrderId);
-    if (!issued) {
+    const usage = usageByOrder.get(row.productionOrderId);
+    if (!issued && !usage) {
       row.materialsIssueSummary = Array.isArray(row.items) && row.items.length
         ? `${row.items.length} material line(s) — none issued yet`
         : '';
@@ -712,17 +748,28 @@ async function syncJobCardTransfersFromIssues(rows, companyId) {
     let linesIssued = 0;
     for (const item of items) {
       const code = item.itemCode || item.componentId || item.productId;
-      const hit = issued.get(code);
+      const hit = issued?.get(code);
       const qty = Number(hit?.qty || 0);
-      // WO Issue Materials posts stock-out — treat as transferred + consumed for JC reconciliation.
+      const reserved = usage?.get(code);
+      // WO Issue Materials posts stock-out as transferred. Actual consumed / damaged stay as recorded.
       item.transferredQty = qty;
-      item.consumedQty = qty;
+      if (reserved) {
+        item.requiredQty = Number(reserved.requiredQuantity || item.requiredQty || 0);
+        item.normalQty = Number(reserved.normalQuantity || 0);
+        item.expectedDamageQty = Number(reserved.expectedDamageQuantity || 0);
+        item.consumedQty = reserved.usageRecorded ? Number(reserved.actualConsumedQuantity || 0) : 0;
+        item.damagedQty = reserved.usageRecorded ? Number(reserved.actualDamagedQuantity || 0) : 0;
+        item.usageRecorded = Boolean(reserved.usageRecorded);
+      } else if (!item.usageRecorded) {
+        item.consumedQty = Number(item.consumedQty || 0);
+        item.damagedQty = Number(item.damagedQty || 0);
+      }
       if (!item.uom) {
         item.uom = hit?.uom || productById.get(code)?.stockUnitName || item.unitOfMeasure || 'Nos';
       }
       if (qty > 0) linesIssued += 1;
     }
-    for (const [componentId, hit] of issued.entries()) {
+    for (const [componentId, hit] of (issued || new Map()).entries()) {
       if (items.some((item) => (item.itemCode || item.componentId) === componentId)) continue;
       items.push({
         itemCode: componentId,
@@ -730,7 +777,8 @@ async function syncJobCardTransfersFromIssues(rows, companyId) {
         uom: hit.uom || 'Nos',
         requiredQty: hit.qty,
         transferredQty: hit.qty,
-        consumedQty: hit.qty
+        consumedQty: 0,
+        damagedQty: 0
       });
       linesIssued += 1;
     }
@@ -742,6 +790,59 @@ async function syncJobCardTransfersFromIssues(rows, companyId) {
       row.totalTimeInMins = Math.round(Number(row.totalTimeInMins) * 100) / 100;
     }
   }
+}
+
+async function attachWorkOrderMaterials(rows, companyId) {
+  for (const row of rows) {
+    const bomQty = Number(row.bom?.quantity || 1) || 1;
+    const planned = Number(row.plannedQuantity || 0);
+    const reservations = row.materialReservations || [];
+    const components = row.bom?.components || [];
+    const source = reservations.length
+      ? reservations
+      : components.map((c) => {
+          const req = workflow.componentRequirement(c, planned, bomQty);
+          return {
+            componentId: c.componentId,
+            componentName: c.componentName,
+            requiredQuantity: req.totalQuantity,
+            normalQuantity: req.normalQuantity,
+            expectedDamageQuantity: req.expectedDamageQuantity,
+            actualConsumedQuantity: 0,
+            actualDamagedQuantity: 0,
+            usageRecorded: false,
+            materialIssues: [],
+            unitOfMeasure: c.unitOfMeasure
+          };
+        });
+    row.materialRequirements = source.map((r) => {
+      const issued = (r.materialIssues || []).reduce((s, i) => s + Number(i.issuedQuantity || 0), 0);
+      const component = components.find((c) => c.componentId === r.componentId);
+      const breakdown = workflow.reservationBreakdown(r, component, planned, bomQty);
+      return {
+        reservationId: r.id || null,
+        productId: r.componentId,
+        productName: r.componentName,
+        unit: r.unitOfMeasure || component?.unitOfMeasure || '',
+        plannedNormal: breakdown.normalQuantity,
+        expectedDamage: breakdown.expectedDamageQuantity,
+        totalRequirement: breakdown.totalQuantity,
+        issuedQty: issued,
+        actualNormal: breakdown.usageRecorded ? breakdown.actualConsumedQuantity : 0,
+        actualDamage: breakdown.usageRecorded ? breakdown.actualDamagedQuantity : 0,
+        damageVariance: breakdown.usageRecorded ? breakdown.actualDamageVariance : null,
+        normalVariance: breakdown.usageRecorded ? breakdown.actualNormalVariance : null,
+        usageRecorded: breakdown.usageRecorded
+      };
+    });
+    row.completionReport = {
+      plannedQuantity: planned,
+      producedQuantity: Number(row.producedQuantity || 0),
+      processLossQty: Number(row.scrapQuantity || 0),
+      materials: row.materialRequirements
+    };
+  }
+  void companyId;
 }
 
 async function decorate(def, rows, companyId) {
@@ -772,7 +873,25 @@ async function decorate(def, rows, companyId) {
   }
   if (def.model === 'manufacturingBOM') {
     // Match ERPNext: Is Active stays checked for Draft + Active; clear only when Obsolete.
-    for (const row of out) row.isActive = String(row.status || '') !== 'Obsolete';
+    for (const row of out) {
+      row.isActive = String(row.status || '') !== 'Obsolete';
+      const bomQty = Number(row.quantity || 1) || 1;
+      row.components = (row.components || []).map((c) => {
+        const per = workflow.componentPerUnit(c, bomQty);
+        return {
+          ...c,
+          expectedDamageMode:
+            c.expectedDamageMode ||
+            (Number(c.expectedDamageQty) > 0 ? 'qty' : Number(c.scrapPercentage) > 0 ? 'percent' : 'none'),
+          normalQtyPerUnit: per.normalPerUnit,
+          expectedDamagePerUnit: per.damagePerUnit,
+          totalIssuePerUnit: per.totalPerUnit
+        };
+      });
+    }
+  }
+  if (def.model === 'manufacturingProductionOrder') {
+    await attachWorkOrderMaterials(out, companyId);
   }
   void companyId;
   return out;

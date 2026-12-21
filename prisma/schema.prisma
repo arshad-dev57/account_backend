@@ -6887,6 +6887,8 @@ model ManufacturingBOMComponent {
   quantity           Float
   unitOfMeasure      String  @map("unit_of_measure")
   scrapPercentage    Float   @default(0) @map("scrap_percentage")
+  expectedDamageMode String  @default("none") @map("expected_damage_mode")
+  expectedDamageQty  Float   @default(0) @map("expected_damage_qty")
   substituteMaterial String? @map("substitute_material")
   operationSequence  Int?    @map("operation_sequence")
   workCenterId       String? @map("work_center_id")
@@ -7262,10 +7264,15 @@ model ManufacturingMaterialReservation {
   productionOrderId String  @map("production_order_id")
   componentId       String  @map("component_id")
   componentName     String  @map("component_name")
-  requiredQuantity  Float   @map("required_quantity")
-  availableQuantity Float   @map("available_quantity")
-  reservedQuantity  Float   @default(0) @map("reserved_quantity")
-  shortageQuantity  Float   @default(0) @map("shortage_quantity")
+  requiredQuantity         Float   @map("required_quantity")
+  normalQuantity           Float   @default(0) @map("normal_quantity")
+  expectedDamageQuantity   Float   @default(0) @map("expected_damage_quantity")
+  actualConsumedQuantity   Float   @default(0) @map("actual_consumed_quantity")
+  actualDamagedQuantity    Float   @default(0) @map("actual_damaged_quantity")
+  usageRecorded            Boolean @default(false) @map("usage_recorded")
+  availableQuantity        Float   @map("available_quantity")
+  reservedQuantity         Float   @default(0) @map("reserved_quantity")
+  shortageQuantity         Float   @default(0) @map("shortage_quantity")
   locationId        String? @map("location_id")
   status            String  @default("Pending") // Pending | Reserved | PartiallyReserved | Completed
   notes             String?

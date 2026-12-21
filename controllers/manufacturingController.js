@@ -13,6 +13,7 @@ const {
   isoWeek
 } = require('../utils/manufacturingAccess');
 const workflow = require('../utils/manufacturingWorkflow');
+const productionCapacity = require('../services/productionCapacityService');
 
 function fail(res, status, message) {
   return res.status(status).json({ success: false, message });
@@ -89,13 +90,31 @@ async function requireProduct(companyId, productId) {
   return product;
 }
 
-async function mapBomComponents(companyId, list) {
+async function mapBomComponents(companyId, list, bomQuantity = 1) {
   const items = Array.isArray(list) ? list : [];
   const out = [];
   for (let i = 0; i < items.length; i += 1) {
     const item = items[i] || {};
     const product = await requireProduct(companyId, item.componentId || item.productId || item.id);
     const quantity = toNum(item.quantity, 1);
+    if (quantity < 0) {
+      const err = new Error(`${product.name}: quantity cannot be negative`);
+      err.status = 400;
+      throw err;
+    }
+    const unitOfMeasure = String(item.unitOfMeasure || product.stockUnitName || '').trim();
+    if (!unitOfMeasure) {
+      const err = new Error(`${product.name}: unit of measure is required`);
+      err.status = 400;
+      throw err;
+    }
+    workflow.assertComponentDamage({
+      ...item,
+      componentName: product.name,
+      quantity,
+      unitOfMeasure
+    });
+    const damage = workflow.normalizeDamageFields(item);
     const workCenterId = emptyToNull(item.workCenterId);
     if (workCenterId) {
       const wc = await prisma.manufacturingWorkCenter.findFirst({
@@ -112,20 +131,32 @@ async function mapBomComponents(companyId, list) {
       componentId: product.id,
       componentName: product.name,
       quantity,
-      unitOfMeasure: item.unitOfMeasure || product.stockUnitName || 'pcs',
-      scrapPercentage: toNum(item.scrapPercentage),
+      unitOfMeasure,
+      scrapPercentage: damage.scrapPercentage,
+      expectedDamageMode: damage.expectedDamageMode,
+      expectedDamageQty: damage.expectedDamageQty,
       substituteMaterial: emptyToNull(item.substituteMaterial || item.substitute),
       operationSequence: item.operationSequence != null && item.operationSequence !== '' ? toNum(item.operationSequence) : null,
       workCenterId,
       estimatedCost: (() => {
         const raw = item.estimatedCost;
         if (raw === undefined || raw === null || raw === '') {
-          return Number(product.costPrice || 0) * quantity;
+          const total = workflow.componentRequirement(
+            { quantity, ...damage, unitOfMeasure },
+            bomQuantity,
+            bomQuantity
+          ).totalQuantity;
+          return Number(product.costPrice || 0) * total;
         }
         const n = Number(raw);
         // Form often sends 0 when Est. cost left blank — fall back to product cost.
         if (!Number.isFinite(n) || n <= 0) {
-          return Number(product.costPrice || 0) * quantity;
+          const total = workflow.componentRequirement(
+            { quantity, ...damage, unitOfMeasure },
+            bomQuantity,
+            bomQuantity
+          ).totalQuantity;
+          return Number(product.costPrice || 0) * total;
         }
         return n;
       })(),
@@ -282,7 +313,7 @@ const RESOURCES = {
     locationSoft: true,
     async toCreate(body, ctx) {
       const product = await requireProduct(ctx.companyId, body.productId);
-      const components = await mapBomComponents(ctx.companyId, body.components);
+      const components = await mapBomComponents(ctx.companyId, body.components, toNum(body.quantity, 1));
       const totalEstimatedCost = components.reduce((s, c) => s + Number(c.estimatedCost || 0), 0);
       return {
         bomNumber: emptyToNull(body.bomNumber) || (await nextNumber(prisma.manufacturingBOM, 'bomNumber', 'BOM', ctx.companyId)),
@@ -982,6 +1013,16 @@ function serializeRow(resourceKey, row) {
       productName: c.componentName,
       sku: c.component?.sku,
       scrapPct: c.scrapPercentage,
+      expectedDamageMode: c.expectedDamageMode || (Number(c.scrapPercentage) > 0 ? 'percent' : Number(c.expectedDamageQty) > 0 ? 'qty' : 'none'),
+      expectedDamageQty: c.expectedDamageQty || 0,
+      ...(() => {
+        const per = workflow.componentPerUnit(c, row.quantity || 1);
+        return {
+          normalQtyPerUnit: per.normalPerUnit,
+          expectedDamagePerUnit: per.damagePerUnit,
+          totalIssuePerUnit: per.totalPerUnit
+        };
+      })(),
       substituteName: c.substituteMaterial,
       operationName: c.operationSequence != null ? `Op ${c.operationSequence}` : null,
       unit: c.unitOfMeasure
@@ -1209,7 +1250,11 @@ const updateResource = wrap(async (req, res) => {
   if (body.plannedQuantity !== undefined) data.plannedQuantity = toNum(body.plannedQuantity);
   if (body.quantity !== undefined && existing.quantity !== undefined) data.quantity = toNum(body.quantity);
   if (key === 'boms' && Array.isArray(body.components)) {
-    const components = await mapBomComponents(req.mfg.companyId, body.components);
+    const components = await mapBomComponents(
+      req.mfg.companyId,
+      body.components,
+      toNum(body.quantity, existing.quantity || 1)
+    );
     data.components = { deleteMany: {}, create: components };
     data.totalEstimatedCost = components.reduce((s, c) => s + Number(c.estimatedCost || 0), 0);
   }
@@ -1368,7 +1413,8 @@ const releaseOrder = wrap(async (req, res) => {
   await prisma.$transaction(async (tx) => {
     if (order.bom?.components?.length && order.materialReservations.length === 0) {
       for (const comp of order.bom.components) {
-        const required = workflow.requiredComponentQty(comp, order.plannedQuantity);
+        const breakdown = workflow.componentRequirement(comp, order.plannedQuantity, order.bom?.quantity || 1);
+        const required = breakdown.totalQuantity;
         const stock = stocks.get(comp.componentId) || { available: 0 };
         const reserved = Math.min(stock.available, required);
         if (reserved > 0) {
@@ -1386,6 +1432,11 @@ const releaseOrder = wrap(async (req, res) => {
             componentId: comp.componentId,
             componentName: comp.componentName,
             requiredQuantity: required,
+            normalQuantity: breakdown.normalQuantity,
+            expectedDamageQuantity: breakdown.expectedDamageQuantity,
+            actualConsumedQuantity: 0,
+            actualDamagedQuantity: 0,
+            usageRecorded: false,
             availableQuantity: stock.available,
             reservedQuantity: reserved,
             shortageQuantity: Math.max(0, required - reserved),
@@ -1408,9 +1459,17 @@ const releaseOrder = wrap(async (req, res) => {
         itemName: c.componentName,
         uom: c.unitOfMeasure || 'Nos',
         sourceWarehouse: order.sourceWarehouseId || null,
-        requiredQty: workflow.requiredComponentQty(c, order.plannedQuantity),
+        ...(() => {
+          const req = workflow.componentRequirement(c, order.plannedQuantity, order.bom?.quantity || 1);
+          return {
+            requiredQty: req.totalQuantity,
+            normalQty: req.normalQuantity,
+            expectedDamageQty: req.expectedDamageQuantity
+          };
+        })(),
         transferredQty: 0,
-        consumedQty: 0
+        consumedQty: 0,
+        damagedQty: 0
       }));
 
       const resolveWorkCenterId = async (raw) => {
@@ -1550,6 +1609,22 @@ const setOrderStatus = (nextStatus, extra = {}) =>
         });
         await workflow.releaseRemainingReservations(tx, order, req.mfg.companyId, {
           cancelled: true
+        });
+        await tx.manufacturingMaterialReservation.updateMany({
+          where: { productionOrderId: order.id, companyId: req.mfg.companyId },
+          data: {
+            actualConsumedQuantity: 0,
+            actualDamagedQuantity: 0,
+            usageRecorded: false
+          }
+        });
+        await tx.manufacturingScrap.deleteMany({
+          where: {
+            productionOrderId: order.id,
+            companyId: req.mfg.companyId,
+            inventoryPosted: false,
+            reason: 'Actual raw material damage'
+          }
         });
         await workflow.cancelChildJobCards(tx, order, req.mfg.userId);
       }
@@ -1873,9 +1948,19 @@ const orderMaterials = wrap(async (req, res) => {
       sku: r.component?.sku,
       unit: r.component?.stockUnitName,
       requiredQty: r.requiredQuantity,
+      normalQty: Number(r.normalQuantity || 0) || Number(r.requiredQuantity || 0),
+      expectedDamageQty: Number(r.expectedDamageQuantity || 0),
       reservedQty: r.reservedQuantity,
       issuedQty: issued,
-      consumedQty: issued,
+      consumedQty: r.usageRecorded ? Number(r.actualConsumedQuantity || 0) : 0,
+      damagedQty: r.usageRecorded ? Number(r.actualDamagedQuantity || 0) : 0,
+      actualNormalVariance: r.usageRecorded
+        ? workflow.roundMfgQty(Number(r.actualConsumedQuantity || 0) - Number(r.normalQuantity || r.requiredQuantity || 0))
+        : null,
+      actualDamageVariance: r.usageRecorded
+        ? workflow.roundMfgQty(Number(r.actualDamagedQuantity || 0) - Number(r.expectedDamageQuantity || 0))
+        : null,
+      usageRecorded: Boolean(r.usageRecorded),
       remainingQty: Math.max(0, Number(r.requiredQuantity) - issued),
       availableQty: stockResolved ? Number(live?.availableStock || 0) : null,
       onHandQty: stockResolved ? Number(live?.currentStock || 0) : null,
@@ -2111,7 +2196,16 @@ const productDefaults = wrap(async (req, res) => {
     unit: c.unitOfMeasure,
     bomQty: c.quantity,
     scrapPct: c.scrapPercentage,
-    requiredQty: workflow.requiredComponentQty(c, qty),
+    expectedDamageMode: c.expectedDamageMode,
+    expectedDamageQty: c.expectedDamageQty,
+    ...(() => {
+      const req = workflow.componentRequirement(c, qty, bom?.quantity || 1);
+      return {
+        normalQty: req.normalQuantity,
+        expectedDamageRequirement: req.expectedDamageQuantity,
+        requiredQty: req.totalQuantity
+      };
+    })(),
     estimatedCost: Number(c.estimatedCost || 0) * qty
   }));
   return ok(res, {
@@ -2167,19 +2261,28 @@ const jobCardDefaults = wrap(async (req, res) => {
     uom: r.component?.stockUnitName || 'Nos',
     sourceWarehouse: emptyToNull(r.locationId) || sourceWh,
     requiredQty: Number(r.requiredQuantity || 0),
+    normalQty: Number(r.normalQuantity || r.requiredQuantity || 0),
+    expectedDamageQty: Number(r.expectedDamageQuantity || 0),
     transferredQty: 0,
-    consumedQty: 0
+    consumedQty: Number(r.actualConsumedQuantity || 0),
+    damagedQty: Number(r.actualDamagedQuantity || 0)
   }));
   if (!items.length && order.bom?.components?.length) {
-    items = order.bom.components.map((c) => ({
-      itemCode: c.componentId,
-      itemName: c.componentName,
-      uom: c.unitOfMeasure || 'Nos',
-      sourceWarehouse: sourceWh,
-      requiredQty: workflow.requiredComponentQty(c, qty),
-      transferredQty: 0,
-      consumedQty: 0
-    }));
+    items = order.bom.components.map((c) => {
+      const req = workflow.componentRequirement(c, qty, order.bom?.quantity || 1);
+      return {
+        itemCode: c.componentId,
+        itemName: c.componentName,
+        uom: c.unitOfMeasure || 'Nos',
+        sourceWarehouse: sourceWh,
+        requiredQty: req.totalQuantity,
+        normalQty: req.normalQuantity,
+        expectedDamageQty: req.expectedDamageQuantity,
+        transferredQty: 0,
+        consumedQty: 0,
+        damagedQty: 0
+      };
+    });
   }
 
   const inspectionRequired = Boolean(order.bom?.inspectionRequired);
@@ -2210,6 +2313,19 @@ const jobCardDefaults = wrap(async (req, res) => {
   });
 });
 
+const productionCapacityOverview = wrap(async (req, res) => {
+  const data = await productionCapacity.overview(prisma, req.mfg.companyId, req.query);
+  return ok(res, data);
+});
+
+const productionCapacityCalculate = wrap(async (req, res) => {
+  const data = await productionCapacity.calculate(prisma, req.mfg.companyId, {
+    ...req.query,
+    ...(req.body || {})
+  });
+  return ok(res, data);
+});
+
 const explodeBom = wrap(async (req, res) => {
   const bom = await prisma.manufacturingBOM.findFirst({
     where: { id: req.params.id, companyId: req.mfg.companyId },
@@ -2225,7 +2341,16 @@ const explodeBom = wrap(async (req, res) => {
       unit: c.unitOfMeasure,
       bomQty: c.quantity,
       scrapPct: c.scrapPercentage,
-      requiredQty: workflow.requiredComponentQty(c, qty),
+      expectedDamageMode: c.expectedDamageMode,
+      expectedDamageQty: c.expectedDamageQty,
+      ...(() => {
+        const req = workflow.componentRequirement(c, qty, bom.quantity || 1);
+        return {
+          normalQty: req.normalQuantity,
+          expectedDamageRequirement: req.expectedDamageQuantity,
+          requiredQty: req.totalQuantity
+        };
+      })(),
       estimatedCost: Number(c.estimatedCost || 0) * qty
     }))
   );
@@ -2392,7 +2517,11 @@ const issueMaterials = wrap(async (req, res) => {
         const hit = issuedByProduct.get(code);
         const qty = Number(hit?.qty || 0);
         item.transferredQty = qty;
-        item.consumedQty = qty;
+        // Issued is not actual consumption. Actual consumed / damaged are recorded separately.
+        if (!item.usageRecorded) {
+          item.consumedQty = Number(item.consumedQty || 0);
+          item.damagedQty = Number(item.damagedQty || 0);
+        }
         if (!item.uom) item.uom = hit?.uom || item.unitOfMeasure || 'Nos';
       }
       for (const [componentId, hit] of issuedByProduct.entries()) {
@@ -2403,7 +2532,8 @@ const issueMaterials = wrap(async (req, res) => {
           uom: hit.uom || 'Nos',
           requiredQty: hit.qty,
           transferredQty: hit.qty,
-          consumedQty: hit.qty,
+          consumedQty: 0,
+          damagedQty: 0,
           sourceWarehouse: defaultLocation
         });
       }
@@ -2420,6 +2550,165 @@ const issueMaterials = wrap(async (req, res) => {
     return rows;
   });
   return ok(res, created);
+});
+
+const completionReport = wrap(async (req, res) => {
+  const order = await loadOrder(req.mfg.companyId, req.params.id);
+  const bomQty = order.bom?.quantity || 1;
+  const reservations = order.materialReservations || [];
+  const rows = (reservations.length ? reservations : (order.bom?.components || []).map((c) => ({
+    componentId: c.componentId,
+    componentName: c.componentName,
+    component: c.component,
+    requiredQuantity: workflow.requiredComponentQty(c, order.plannedQuantity, bomQty),
+    ...(() => {
+      const req = workflow.componentRequirement(c, order.plannedQuantity, bomQty);
+      return { normalQuantity: req.normalQuantity, expectedDamageQuantity: req.expectedDamageQuantity };
+    })(),
+    actualConsumedQuantity: 0,
+    actualDamagedQuantity: 0,
+    usageRecorded: false,
+    materialIssues: [],
+    unitOfMeasure: c.unitOfMeasure
+  }))).map((r) => {
+    const issued = (r.materialIssues || []).reduce((s, i) => s + Number(i.issuedQuantity || 0), 0);
+    const breakdown = workflow.reservationBreakdown(
+      r,
+      (order.bom?.components || []).find((c) => c.componentId === r.componentId),
+      order.plannedQuantity,
+      bomQty
+    );
+    return {
+      reservationId: r.id || null,
+      productId: r.componentId,
+      productName: r.componentName,
+      unit: r.component?.stockUnitName || r.unitOfMeasure || '',
+      plannedNormal: breakdown.normalQuantity,
+      expectedDamage: breakdown.expectedDamageQuantity,
+      totalRequirement: breakdown.totalQuantity,
+      issuedQty: issued,
+      actualNormal: breakdown.usageRecorded ? breakdown.actualConsumedQuantity : 0,
+      actualDamage: breakdown.usageRecorded ? breakdown.actualDamagedQuantity : 0,
+      damageVariance: breakdown.usageRecorded ? breakdown.actualDamageVariance : null,
+      normalVariance: breakdown.usageRecorded ? breakdown.actualNormalVariance : null,
+      usageRecorded: breakdown.usageRecorded
+    };
+  });
+  return ok(res, {
+    orderId: order.id,
+    orderNumber: order.orderNumber,
+    status: order.status,
+    plannedQuantity: order.plannedQuantity,
+    producedQuantity: order.producedQuantity,
+    processLossQty: order.scrapQuantity,
+    materials: rows
+  });
+});
+
+const recordMaterialUsage = wrap(async (req, res) => {
+  const { companyId, userId } = req.mfg;
+  const order = await loadOrder(companyId, req.params.id || req.body.productionOrderId);
+  if (['Draft', 'Planned', 'Cancelled', 'Closed'].includes(order.status)) {
+    return fail(res, 400, `Cannot record material usage for an order in ${order.status} status`);
+  }
+  const lines = Array.isArray(req.body?.lines) ? req.body.lines : [];
+  if (!lines.length) return fail(res, 400, 'Enter actual consumed and actual damaged quantities');
+  const updated = await prisma.$transaction(async (tx) => {
+    const saved = [];
+    for (const line of lines) {
+      const reservation = (order.materialReservations || []).find(
+        (r) => r.id === line.reservationId || r.componentId === (line.componentId || line.productId)
+      );
+      if (!reservation) {
+        const err = new Error('Material reservation not found for this work order');
+        err.status = 400;
+        throw err;
+      }
+      const issued = (reservation.materialIssues || []).reduce((s, i) => s + Number(i.issuedQuantity || 0), 0);
+      const usage = workflow.assertActualUsage({
+        actualConsumedQuantity: line.actualConsumedQuantity ?? line.actualNormal,
+        actualDamagedQuantity: line.actualDamagedQuantity ?? line.actualDamage,
+        issuedQuantity: issued,
+        componentName: reservation.componentName
+      });
+      const row = await tx.manufacturingMaterialReservation.update({
+        where: { id: reservation.id },
+        data: {
+          actualConsumedQuantity: usage.consumed,
+          actualDamagedQuantity: usage.damaged,
+          usageRecorded: true,
+          updatedBy: userId
+        }
+      });
+      await tx.manufacturingScrap.deleteMany({
+        where: {
+          productionOrderId: order.id,
+          companyId,
+          materialId: reservation.componentId,
+          inventoryPosted: false,
+          reason: 'Actual raw material damage'
+        }
+      });
+      if (usage.damaged > 0) {
+        const product = await requireProduct(companyId, reservation.componentId);
+        await tx.manufacturingScrap.create({
+          data: {
+            scrapNumber: await nextNumber(tx.manufacturingScrap, 'scrapNumber', 'SCR', companyId),
+            productionOrderId: order.id,
+            productId: product.id,
+            productName: product.name,
+            materialId: product.id,
+            materialName: product.name,
+            quantity: usage.damaged,
+            unitOfMeasure: product.stockUnitName || reservation.component?.stockUnitName || 'pcs',
+            reason: 'Actual raw material damage',
+            scrapDate: new Date(),
+            cost: Number(product.costPrice || 0) * usage.damaged,
+            recoverable: false,
+            inventoryPosted: false,
+            notes: 'Recorded actual raw-material damage. Stock was already posted on material issue.',
+            createdBy: userId,
+            companyId
+          }
+        });
+      }
+      saved.push(row);
+    }
+
+    const reservations = await tx.manufacturingMaterialReservation.findMany({
+      where: { productionOrderId: order.id, companyId }
+    });
+    const usageByProduct = new Map(reservations.map((r) => [r.componentId, r]));
+    const jobCards = await tx.manufacturingWorkOrder.findMany({
+      where: { productionOrderId: order.id, companyId }
+    });
+    for (const jc of jobCards) {
+      const items = Array.isArray(jc.items) ? jc.items.map((item) => ({ ...item })) : [];
+      for (const item of items) {
+        const hit = usageByProduct.get(item.itemCode || item.componentId || item.productId);
+        if (!hit?.usageRecorded) continue;
+        item.consumedQty = Number(hit.actualConsumedQuantity || 0);
+        item.damagedQty = Number(hit.actualDamagedQuantity || 0);
+        item.usageRecorded = true;
+      }
+      await tx.manufacturingWorkOrder.update({
+        where: { id: jc.id },
+        data: { items, updatedBy: userId }
+      });
+    }
+
+    await workflow.recordHistory(tx, {
+      entityType: 'production-order',
+      entityId: order.id,
+      fromStatus: order.status,
+      toStatus: order.status,
+      reason: 'Recorded actual consumed and actual damaged quantities',
+      createdBy: userId,
+      companyId
+    });
+    return saved;
+  });
+  return ok(res, updated);
 });
 
 const recordScrap = wrap(async (req, res) => {
@@ -2907,7 +3196,11 @@ async function explodeRequirements(companyId, locationId) {
   };
   orders.forEach((order) => {
     (order.bom?.components || []).forEach((c) => {
-      add(c.componentId, c.componentName, Number(c.quantity) * Number(order.plannedQuantity) * (1 + Number(c.scrapPercentage || 0) / 100));
+      add(
+        c.componentId,
+        c.componentName,
+        workflow.requiredComponentQty(c, order.plannedQuantity, order.bom?.quantity || 1)
+      );
     });
   });
   demands.forEach((d) => add(d.productId, d.productName, Number(d.quantity)));
@@ -3385,12 +3678,16 @@ module.exports = {
   orderCosting,
   orderHistory,
   issueMaterials,
+  recordMaterialUsage,
+  completionReport,
   recordScrap,
   recordByproducts,
   recordOutput,
   productDefaults,
   jobCardDefaults,
   explodeBom,
+  productionCapacityOverview,
+  productionCapacityCalculate,
   workOrderAction,
   dashboard,
   runMrp,

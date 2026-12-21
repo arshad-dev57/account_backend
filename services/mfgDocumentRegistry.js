@@ -10,6 +10,8 @@
  *   Workstation = ManufacturingWorkCenter
  */
 
+const workflow = require('../utils/manufacturingWorkflow');
+
 const DRAFT_ACTIVE = [
   { key: 'submit', label: 'Submit', from: ['Draft'], to: 'Active', action: 'edit' },
   { key: 'obsolete', label: 'Mark Obsolete', from: ['Active'], to: 'Obsolete', action: 'edit' }
@@ -113,20 +115,44 @@ const registry = {
         mapRow: (row) => {
           const quantity = Number(row.quantity) || 0;
           const rate = Number(row.rate) || 0;
+          const unitOfMeasure = String(row.unitOfMeasure || '').trim();
+          if (!row.componentId) {
+            return {
+              componentId: row.componentId,
+              componentName: row.componentName || '',
+              quantity,
+              unitOfMeasure: unitOfMeasure || 'Nos',
+              rate,
+              estimatedCost: 0,
+              scrapPercentage: 0,
+              expectedDamageMode: 'none',
+              expectedDamageQty: 0,
+              sequence: Number(row.sequence) || 0
+            };
+          }
+          workflow.assertComponentDamage({
+            ...row,
+            quantity,
+            unitOfMeasure,
+            componentName: row.componentName || 'Component'
+          });
+          const damage = workflow.normalizeDamageFields(row);
           const estimatedCost =
             Number(row.estimatedCost || row.amount) || Math.round(quantity * rate * 10000) / 10000;
           return {
             componentId: row.componentId,
             componentName: row.componentName || '',
             quantity,
-            unitOfMeasure: row.unitOfMeasure || 'Nos',
+            unitOfMeasure,
             rate,
             estimatedCost,
             bomNo: row.bomNo || null,
             sourceWarehouse: row.sourceWarehouse || null,
             doNotExplode: Boolean(row.doNotExplode),
             percentage: Number(row.percentage) || 0,
-            scrapPercentage: Number(row.scrapPercentage) || 0,
+            scrapPercentage: damage.scrapPercentage,
+            expectedDamageMode: damage.expectedDamageMode,
+            expectedDamageQty: damage.expectedDamageQty,
             sequence: Number(row.sequence) || 0,
             notes: row.notes || null
           };
@@ -254,6 +280,18 @@ const registry = {
         rows: [
           { n: 'componentId', l: 'Item Code', t: 'link', o: 'product', r: true },
           { n: 'quantity', l: 'Qty', t: 'float', r: true, d: 0 },
+          { n: 'normalQtyPerUnit', l: 'Normal / Unit', t: 'float', d: 0, ro: true },
+          {
+            n: 'expectedDamageMode',
+            l: 'Expected Damage',
+            t: 'select',
+            o: ['none', 'qty', 'percent'],
+            d: 'none'
+          },
+          { n: 'expectedDamageQty', l: 'Damage Qty / Unit', t: 'float', d: 0 },
+          { n: 'scrapPercentage', l: 'Damage %', t: 'float', d: 0 },
+          { n: 'expectedDamagePerUnit', l: 'Expected Damage / Unit', t: 'float', d: 0, ro: true },
+          { n: 'totalIssuePerUnit', l: 'Total Issue / Unit', t: 'float', d: 0, ro: true },
           {
             n: 'unitOfMeasure',
             l: 'UOM',
@@ -610,6 +648,11 @@ const registry = {
     buttons: WORK_ORDER_BUTTONS,
     columns: ['orderNumber', 'productName', 'salesOrderReference', 'plannedQuantity', 'producedQuantity', 'status', 'startDate'],
     search: ['orderNumber', 'productName'],
+    include: {
+      materialReservations: { include: { materialIssues: true } },
+      scraps: true,
+      bom: { include: { components: true } }
+    },
     fields: [
       {
         n: 'orderNumber',
@@ -989,15 +1032,18 @@ const registry = {
         n: 'items',
         l: 'Items',
         t: 'table',
-        hint: 'From Work Order BOM / issues. Transferred & Consumed follow Issue Materials (WO). Qty is per line UOM — do not add Nos + KG.',
+        hint: 'From Work Order BOM / issues. Issued qty is transferred. Actual consumed and actual damage are recorded separately and are not copied from expected damage. Qty is per line UOM — do not add Nos + KG.',
         rows: [
           { n: 'itemCode', l: 'Item Code', t: 'link', o: 'product', r: true },
           { n: 'itemName', l: 'Item Name', t: 'data', ro: true },
           { n: 'uom', l: 'UOM', t: 'data', ro: true, d: 'Nos' },
           { n: 'sourceWarehouse', l: 'Source Warehouse', t: 'link', o: 'warehouse' },
           { n: 'requiredQty', l: 'Required Qty', t: 'float', d: 0 },
+          { n: 'normalQty', l: 'Normal Qty', t: 'float', d: 0, ro: true },
+          { n: 'expectedDamageQty', l: 'Expected Damage', t: 'float', d: 0, ro: true },
           { n: 'transferredQty', l: 'Transferred Qty', t: 'float', d: 0, ro: true },
-          { n: 'consumedQty', l: 'Consumed Qty', t: 'float', d: 0, ro: true }
+          { n: 'consumedQty', l: 'Actual Consumed', t: 'float', d: 0, ro: true },
+          { n: 'damagedQty', l: 'Actual Damage', t: 'float', d: 0, ro: true }
         ]
       },
       {

@@ -480,9 +480,14 @@ const reports = {
     columns: [
       { key: 'orderNumber', label: 'Work Order' },
       { key: 'componentName', label: 'Item' },
+      { key: 'plannedNormal', label: 'Planned normal', type: 'number' },
+      { key: 'expectedDamage', label: 'Expected damage', type: 'number' },
       { key: 'issuedQuantity', label: 'Issued', type: 'number' },
       { key: 'returnedQuantity', label: 'Returned', type: 'number' },
-      { key: 'netConsumed', label: 'Net consumed', type: 'number' },
+      { key: 'actualNormal', label: 'Actual normal', type: 'number' },
+      { key: 'actualDamage', label: 'Actual damage', type: 'number' },
+      { key: 'damageVariance', label: 'Damage variance', type: 'number' },
+      { key: 'netConsumed', label: 'Net issued', type: 'number' },
       { key: 'unitOfMeasure', label: 'UOM' },
       { key: 'consumptionDate', label: 'Issue date', type: 'date' }
     ],
@@ -495,7 +500,23 @@ const reports = {
           productionOrder: { status: { not: 'Cancelled' } }
         },
         include: {
-          productionOrder: { select: { orderNumber: true, status: true } }
+          productionOrder: {
+            select: {
+              orderNumber: true,
+              status: true,
+              materialReservations: {
+                select: {
+                  componentId: true,
+                  normalQuantity: true,
+                  expectedDamageQuantity: true,
+                  requiredQuantity: true,
+                  actualConsumedQuantity: true,
+                  actualDamagedQuantity: true,
+                  usageRecorded: true
+                }
+              }
+            }
+          }
         },
         orderBy: { issueDate: 'desc' },
         take: 500
@@ -503,9 +524,18 @@ const reports = {
       const grouped = new Map();
       for (const issue of issues) {
         const key = `${issue.productionOrderId}|${issue.componentId}|${issue.unitOfMeasure || ''}`;
+        const reservation = (issue.productionOrder?.materialReservations || []).find(
+          (r) => r.componentId === issue.componentId
+        );
+        const breakdown = workflow.reservationBreakdown(reservation || {});
         const row = grouped.get(key) || {
           orderNumber: issue.productionOrder?.orderNumber || '',
           componentName: issue.componentName || '',
+          plannedNormal: breakdown.normalQuantity,
+          expectedDamage: breakdown.expectedDamageQuantity,
+          actualNormal: breakdown.usageRecorded ? breakdown.actualConsumedQuantity : 0,
+          actualDamage: breakdown.usageRecorded ? breakdown.actualDamagedQuantity : 0,
+          damageVariance: breakdown.usageRecorded ? breakdown.actualDamageVariance : null,
           issuedQuantity: 0,
           returnedQuantity: 0,
           unitOfMeasure: issue.unitOfMeasure || '',
@@ -523,6 +553,83 @@ const reports = {
         ...row,
         netConsumed: Math.max(0, row.issuedQuantity - row.returnedQuantity)
       }));
+    }
+  },
+
+  'work-order-material-damage': {
+    doctype: 'Work Order Material Damage',
+    dateBasis: 'Work Order start date',
+    filterDefs: workOrderSummaryFilters(),
+    columns: [
+      { key: 'orderNumber', label: 'Work Order' },
+      { key: 'productName', label: 'Finished item' },
+      { key: 'componentName', label: 'Component' },
+      { key: 'plannedNormal', label: 'Planned normal', type: 'number' },
+      { key: 'expectedDamage', label: 'Expected damage', type: 'number' },
+      { key: 'actualNormal', label: 'Actual normal', type: 'number' },
+      { key: 'actualDamage', label: 'Actual damage', type: 'number' },
+      { key: 'damageVariance', label: 'Damage variance', type: 'number' },
+      { key: 'unitOfMeasure', label: 'UOM' },
+      { key: 'status', label: 'Status' }
+    ],
+    async build(companyId, query) {
+      const { from, to } = range(query);
+      const where = { companyId, startDate: { gte: from, lte: to }, status: { not: 'Cancelled' } };
+      const workOrder = contains(query, 'workOrder');
+      const item = contains(query, 'item');
+      if (workOrder) where.orderNumber = workOrder;
+      if (item) where.productName = item;
+      const orders = await prisma.manufacturingProductionOrder.findMany({
+        where,
+        include: {
+          materialReservations: true,
+          bom: { include: { components: true } }
+        },
+        orderBy: { startDate: 'desc' },
+        take: 300
+      });
+      const rows = [];
+      for (const order of orders) {
+        const bomQty = Number(order.bom?.quantity || 1) || 1;
+        const reservations = order.materialReservations || [];
+        const source = reservations.length
+          ? reservations
+          : (order.bom?.components || []).map((c) => {
+              const req = workflow.componentRequirement(c, order.plannedQuantity, bomQty);
+              return {
+                componentId: c.componentId,
+                componentName: c.componentName,
+                requiredQuantity: req.totalQuantity,
+                normalQuantity: req.normalQuantity,
+                expectedDamageQuantity: req.expectedDamageQuantity,
+                actualConsumedQuantity: 0,
+                actualDamagedQuantity: 0,
+                usageRecorded: false
+              };
+            });
+        for (const reservation of source) {
+          const component = (order.bom?.components || []).find((c) => c.componentId === reservation.componentId);
+          const breakdown = workflow.reservationBreakdown(
+            reservation,
+            component,
+            order.plannedQuantity,
+            bomQty
+          );
+          rows.push({
+            orderNumber: order.orderNumber,
+            productName: order.productName,
+            componentName: reservation.componentName,
+            plannedNormal: breakdown.normalQuantity,
+            expectedDamage: breakdown.expectedDamageQuantity,
+            actualNormal: breakdown.usageRecorded ? breakdown.actualConsumedQuantity : 0,
+            actualDamage: breakdown.usageRecorded ? breakdown.actualDamagedQuantity : 0,
+            damageVariance: breakdown.usageRecorded ? breakdown.actualDamageVariance : null,
+            unitOfMeasure: component?.unitOfMeasure || '',
+            status: order.status
+          });
+        }
+      }
+      return rows;
     }
   },
 

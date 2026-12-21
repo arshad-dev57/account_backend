@@ -127,10 +127,168 @@ function fgReceiptCap(order) {
   return order?.inventoryPosted ? remainingToProduce : Math.max(remainingToProduce, already);
 }
 
-function requiredComponentQty(component, plannedQty) {
-  const qty = Number(component.quantity || 0) * Number(plannedQty || 0);
-  const scrap = 1 + Number(component.scrapPercentage || 0) / 100;
-  return qty * scrap;
+function roundMfgQty(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n === 0) return 0;
+  return Math.round(n * 1e6) / 1e6;
+}
+
+function mfgError(message, status = 400) {
+  const err = new Error(message);
+  err.status = status;
+  return err;
+}
+
+function damageSpec(component = {}) {
+  const qty = Number(component.expectedDamageQty ?? component.expectedDamageQuantity ?? 0);
+  const pct = Number(component.scrapPercentage ?? component.scrapPct ?? 0);
+  let mode = String(component.expectedDamageMode || '').trim().toLowerCase();
+  if (!['none', 'qty', 'percent'].includes(mode)) mode = '';
+  if (!mode) {
+    if (qty > 0 && pct > 0) mode = 'conflict';
+    else if (qty > 0) mode = 'qty';
+    else if (pct > 0) mode = 'percent';
+    else mode = 'none';
+  }
+  return { mode, qty: Number.isFinite(qty) ? qty : 0, pct: Number.isFinite(pct) ? pct : 0 };
+}
+
+function assertNonNegativeQty(value, label) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 0) {
+    throw mfgError(`${label} cannot be negative`);
+  }
+  return n;
+}
+
+function assertComponentDamage(component = {}, label = 'Component') {
+  const name = component.componentName || component.productName || label;
+  const quantity = Number(component.quantity);
+  if (!Number.isFinite(quantity) || quantity <= 0) {
+    throw mfgError(`${name}: quantity must be greater than 0`);
+  }
+  const uom = String(component.unitOfMeasure || component.unit || '').trim();
+  if (!uom) throw mfgError(`${name}: unit of measure is required`);
+  const spec = damageSpec(component);
+  assertNonNegativeQty(spec.qty, `${name}: expected damage quantity`);
+  assertNonNegativeQty(spec.pct, `${name}: expected damage percent`);
+  if (spec.mode === 'conflict' || (spec.qty > 0 && spec.pct > 0)) {
+    throw mfgError(`${name}: enter expected damage as a fixed quantity or a percentage, not both`);
+  }
+  if (spec.mode === 'qty' && spec.pct > 0) {
+    throw mfgError(`${name}: enter expected damage as a fixed quantity or a percentage, not both`);
+  }
+  if (spec.mode === 'percent' && spec.qty > 0) {
+    throw mfgError(`${name}: enter expected damage as a fixed quantity or a percentage, not both`);
+  }
+  if (!['none', 'qty', 'percent'].includes(spec.mode)) {
+    throw mfgError(`${name}: expected damage mode must be none, qty, or percent`);
+  }
+  return spec;
+}
+
+function normalizeDamageFields(component = {}) {
+  const spec = damageSpec(component);
+  if (spec.mode === 'qty') {
+    return {
+      expectedDamageMode: 'qty',
+      expectedDamageQty: roundMfgQty(spec.qty),
+      scrapPercentage: 0
+    };
+  }
+  if (spec.mode === 'percent') {
+    return {
+      expectedDamageMode: 'percent',
+      expectedDamageQty: 0,
+      scrapPercentage: roundMfgQty(spec.pct)
+    };
+  }
+  return {
+    expectedDamageMode: 'none',
+    expectedDamageQty: 0,
+    scrapPercentage: 0
+  };
+}
+
+function componentPerUnit(component, bomQuantity = 1, options = {}) {
+  const applyDamage = options.applyDamage !== false;
+  const loss = Number(options.processLossMultiplier);
+  const processLossMultiplier = Number.isFinite(loss) && loss > 0 ? loss : 1;
+  const bomQty = Math.max(Number(bomQuantity) || 1, 1e-9);
+  const spec = damageSpec(component);
+  const normalPerUnit = roundMfgQty((Number(component.quantity || 0) / bomQty) * processLossMultiplier);
+  let damagePerUnit = 0;
+  if (applyDamage) {
+    // Fixed qty is entered per finished unit. Percent is of the normal qty per finished unit.
+    if (spec.mode === 'qty') damagePerUnit = Number(spec.qty || 0);
+    else if (spec.mode === 'percent') damagePerUnit = (Number(component.quantity || 0) / bomQty) * (spec.pct / 100);
+  }
+  damagePerUnit = roundMfgQty(damagePerUnit * processLossMultiplier);
+  return {
+    mode: spec.mode,
+    normalPerUnit,
+    damagePerUnit,
+    totalPerUnit: roundMfgQty(normalPerUnit + damagePerUnit),
+    unitOfMeasure: component.unitOfMeasure || component.unit || ''
+  };
+}
+
+function componentRequirement(component, plannedQty, bomQuantity = 1, options = {}) {
+  const per = componentPerUnit(component, bomQuantity, options);
+  const planned = Number(plannedQty || 0);
+  const normalQuantity = roundMfgQty(per.normalPerUnit * planned);
+  const expectedDamageQuantity = roundMfgQty(per.damagePerUnit * planned);
+  return {
+    ...per,
+    plannedQuantity: planned,
+    normalQuantity,
+    expectedDamageQuantity,
+    totalQuantity: roundMfgQty(normalQuantity + expectedDamageQuantity)
+  };
+}
+
+function requiredComponentQty(component, plannedQty, bomQuantity = 1) {
+  return componentRequirement(component, plannedQty, bomQuantity).totalQuantity;
+}
+
+function reservationBreakdown(reservation = {}, component, plannedQty, bomQuantity = 1) {
+  const required = Number(reservation.requiredQuantity || 0);
+  let normal = Number(reservation.normalQuantity || 0);
+  let damage = Number(reservation.expectedDamageQuantity || 0);
+  if (normal <= 0 && damage <= 0 && required > 0) {
+    if (component) {
+      const computed = componentRequirement(component, plannedQty, bomQuantity);
+      normal = computed.normalQuantity;
+      damage = computed.expectedDamageQuantity;
+    } else {
+      normal = required;
+      damage = 0;
+    }
+  }
+  const actualNormal = Number(reservation.actualConsumedQuantity || 0);
+  const actualDamage = Number(reservation.actualDamagedQuantity || 0);
+  return {
+    normalQuantity: roundMfgQty(normal),
+    expectedDamageQuantity: roundMfgQty(damage),
+    totalQuantity: roundMfgQty(normal + damage || required),
+    actualConsumedQuantity: roundMfgQty(actualNormal),
+    actualDamagedQuantity: roundMfgQty(actualDamage),
+    actualNormalVariance: roundMfgQty(actualNormal - normal),
+    actualDamageVariance: roundMfgQty(actualDamage - damage),
+    usageRecorded: Boolean(reservation.usageRecorded)
+  };
+}
+
+function assertActualUsage({ actualConsumedQuantity, actualDamagedQuantity, issuedQuantity, componentName }) {
+  const consumed = assertNonNegativeQty(actualConsumedQuantity, `${componentName || 'Component'}: actual consumed quantity`);
+  const damaged = assertNonNegativeQty(actualDamagedQuantity, `${componentName || 'Component'}: actual damaged quantity`);
+  const issued = Number(issuedQuantity || 0);
+  if (consumed + damaged - issued > 1e-6) {
+    throw mfgError(
+      `${componentName || 'Component'}: actual consumed (${consumed}) + actual damage (${damaged}) cannot exceed issued quantity (${issued})`
+    );
+  }
+  return { consumed: roundMfgQty(consumed), damaged: roundMfgQty(damaged) };
 }
 
 function assertTransition(fromStatus, toStatus) {
@@ -697,7 +855,15 @@ module.exports = {
   SOURCE_WAREHOUSE_STOCK_MISSING,
   resolveMaterialWarehouseId,
   stockQty,
+  roundMfgQty,
+  damageSpec,
+  assertComponentDamage,
+  normalizeDamageFields,
+  componentPerUnit,
+  componentRequirement,
   requiredComponentQty,
+  reservationBreakdown,
+  assertActualUsage,
   accountedOutput,
   isOperationReportComplete,
   resolveOperationReport,

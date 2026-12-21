@@ -56,6 +56,8 @@ router.put('/settings', mfg.settingsUpdate);
 
 router.get('/mrp', mfg.runMrp);
 router.get('/material-shortage', mfg.materialShortage);
+router.get('/production-capacity', mfg.productionCapacityOverview);
+router.post('/production-capacity/calculate', mfg.productionCapacityCalculate);
 router.get('/mps/explode', mfg.mpsExplode);
 
 router.get('/costing/product/:productId', mfg.productCost);
@@ -75,6 +77,7 @@ router.get('/job-card-defaults', mfg.jobCardDefaults);
 router.get('/boms/:id/explode', mfg.explodeBom);
 
 router.get('/production-orders/:id/materials', mfg.orderMaterials);
+router.get('/production-orders/:id/completion-report', mfg.completionReport);
 router.get('/production-orders/:id/operations', mfg.orderOperations);
 router.get('/production-orders/:id/costing', mfg.orderCosting);
 router.get('/production-orders/:id/history', mfg.orderHistory);
@@ -87,6 +90,7 @@ router.post('/production-orders/:id/close', mfg.closeOrder);
 router.post('/production-orders/:id/close-short', mfg.closeShortOrder);
 router.post('/production-orders/:id/cancel', mfg.cancelOrder);
 router.post('/production-orders/:id/issue-materials', mfg.issueMaterials);
+router.post('/production-orders/:id/record-material-usage', mfg.recordMaterialUsage);
 router.post('/production-orders/:id/record-scrap', mfg.recordScrap);
 router.post('/production-orders/:id/record-byproducts', mfg.recordByproducts);
 router.post('/production-orders/:id/record-output', mfg.recordOutput);
