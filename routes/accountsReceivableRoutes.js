@@ -6,6 +6,7 @@ const {
   getCustomers,
   getCustomer,
   updateCustomer,
+  adjustCustomerReceivable,
   deleteCustomer,
   createInvoice,
   getInvoices,
@@ -30,6 +31,8 @@ router.get('/aged', getAgedReceivables);
 router.route('/customers')
   .get(getCustomers)
   .post(createCustomer);
+
+router.put('/customers/:id/receivable', adjustCustomerReceivable);
 
 router.route('/customers/:id')
   .get(getCustomer)

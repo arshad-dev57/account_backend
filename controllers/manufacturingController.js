@@ -1627,6 +1627,14 @@ const setOrderStatus = (nextStatus, extra = {}) =>
           }
         });
         await workflow.cancelChildJobCards(tx, order, req.mfg.userId);
+        const costing = require('../services/mfgCostingService');
+        const accounting = require('../services/mfgCostAccounting');
+        await accounting.reverseOrderAbsorptions(tx, {
+          companyId: req.mfg.companyId,
+          userId: req.mfg.userId,
+          productionOrderId: order.id
+        });
+        await costing.reverseCapitalization(tx, order.id);
       }
       await tx.manufacturingProductionOrder.update({
         where: { id: order.id },
@@ -1745,9 +1753,12 @@ const completeOrder = wrap(async (req, res) => {
     }
   }
   const updated = await prisma.$transaction(async (tx) => {
+    const costing = require('../services/mfgCostingService');
+    await costing.absorbCurrentCosts(tx, req.mfg.companyId, req.mfg.userId, order.id);
     const { unitCost, costBasis } = await workflow.productionReceiptCost(
       tx, req.mfg.companyId, order, thisReceipt, Math.max(planned, produced)
     );
+    await costing.capitalizeReceipt(tx, req.mfg.companyId, order.id, thisReceipt, nextStatus === 'Completed');
     await workflow.postStockIn(tx, {
       companyId: req.mfg.companyId,
       productId: order.productId,
@@ -2005,17 +2016,21 @@ const orderOperations = wrap(async (req, res) => {
 });
 
 const orderCosting = wrap(async (req, res) => {
-  const order = await loadOrder(req.mfg.companyId, req.params.id);
-  const data = workflow.orderCostBreakdown(order);
-  const plannedTotal = data.totalCost;
-  const actualTotal = data.totalCost;
+  const costing = require('../services/mfgCostingService');
+  const { snapshot } = await costing.buildWorkOrderCosting(prisma, req.mfg.companyId, req.params.id, { persist: true });
   return ok(res, {
-    ...data,
-    overhead: data.overhead,
-    plannedCost: plannedTotal,
-    actualCost: actualTotal,
-    variance: actualTotal - plannedTotal,
-    unitProductionCost: data.unitCost
+    ...snapshot,
+    plannedCost: snapshot.plannedCost,
+    actualCost: snapshot.actualCost,
+    variance: snapshot.variance,
+    unitProductionCost: snapshot.unitCost,
+    materialCost: snapshot.materialCost,
+    laborCost: snapshot.labourCost,
+    machineCost: snapshot.machineCost,
+    overhead: snapshot.overhead,
+    additionalCost: snapshot.additionalCost,
+    totalCost: snapshot.actualCost,
+    unitCost: snapshot.unitCost
   });
 });
 
@@ -2122,10 +2137,13 @@ const workOrderAction = (action) =>
       }
       await prisma.$transaction(async (tx) => {
         if (shouldReceiveFg) {
+          const costing = require('../services/mfgCostingService');
+          await costing.absorbCurrentCosts(tx, req.mfg.companyId, req.mfg.userId, parent.id);
           const fullParent = await loadOrder(req.mfg.companyId, parent.id).catch(() => parent);
           const { unitCost, costBasis } = await workflow.productionReceiptCost(
             tx, req.mfg.companyId, fullParent, fgQty, Math.max(parent.plannedQuantity, rolled.producedQuantity)
           );
+          await costing.capitalizeReceipt(tx, req.mfg.companyId, parent.id, fgQty, true);
           await workflow.postStockIn(tx, {
             companyId: req.mfg.companyId,
             productId: parent.productId,
@@ -2706,6 +2724,8 @@ const recordMaterialUsage = wrap(async (req, res) => {
       createdBy: userId,
       companyId
     });
+    const costing = require('../services/mfgCostingService');
+    await costing.buildWorkOrderCosting(tx, companyId, order.id, { persist: true });
     return saved;
   });
   return ok(res, updated);
@@ -3344,7 +3364,14 @@ const productCost = wrap(async (req, res) => {
     (s, o) => s + workflow.operationCost(o, 1).machineCost,
     0
   );
-  const overhead = laborCost * 0.1;
+  const settings = await workflow.companySettings(prisma, req.mfg.companyId);
+  const calc = require('../services/mfgCostingCalc');
+  const overhead = calc.plannedOverhead({
+    labour: laborCost,
+    machine: machineCost,
+    labourHours: (routing?.operations || []).reduce((sum, op) => sum + workflow.operationCost(op, 1).hours, 0),
+    settings
+  }).amount;
   return ok(res, {
     productId: product.id,
     productName: product.name,

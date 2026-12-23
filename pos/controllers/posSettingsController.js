@@ -1,7 +1,9 @@
 const prisma = require('../../prisma/client');
 
 function normalizePosMode(value) {
-  return value === 'restaurant' ? 'restaurant' : 'retail';
+  if (value === 'restaurant') return 'restaurant';
+  if (value === 'optical') return 'optical';
+  return 'retail';
 }
 
 /** GET /api/pos/settings */
@@ -35,7 +37,7 @@ exports.getSettings = async (req, res) => {
   }
 };
 
-/** PATCH /api/pos/settings — admin sets retail vs restaurant */
+/** PATCH /api/pos/settings — admin sets retail vs restaurant vs optical */
 exports.updateSettings = async (req, res) => {
   try {
     const role = (req.user?.role || '').toLowerCase();
@@ -49,10 +51,10 @@ exports.updateSettings = async (req, res) => {
     }
 
     const { posMode } = req.body || {};
-    if (!posMode || !['retail', 'restaurant'].includes(posMode)) {
+    if (!posMode || !['retail', 'restaurant', 'optical'].includes(posMode)) {
       return res.status(400).json({
         success: false,
-        message: 'posMode must be "retail" or "restaurant"',
+        message: 'posMode must be "retail", "restaurant" or "optical"',
       });
     }
 

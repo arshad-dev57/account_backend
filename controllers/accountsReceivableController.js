@@ -10,6 +10,13 @@ const {
   salesInvoiceLocationWhere,
   warehouseInvoiceLocationWhere
 } = require('../utils/accountingLocationHelper');
+const {
+  generateUniqueCustomerNumber,
+  setCustomerOpeningReceivable,
+  getOpeningReceivableMap,
+  getOpeningReceivableAmount,
+  roundMoney,
+} = require('../services/customerReceivableService');
 
 async function warehouseInvoiceFyDateFilter(companyId, fiscalYearId) {
   if (!fiscalYearId) return null;
@@ -249,7 +256,9 @@ const createCustomer = async (req, res) => {
       address,
       shippingAddress,
       billingAddress,
-      notes
+      notes,
+      receivableAmount,
+      openingReceivable
     } = req.body;
 
     const userId = req.user.id;
@@ -279,10 +288,7 @@ const createCustomer = async (req, res) => {
 
     let finalCustomerNumber = customerNumber;
     if (!finalCustomerNumber) {
-      const count = await prisma.customer.count({
-        where: { companyId: companyId}
-      });
-      finalCustomerNumber = `CUST-${String(count + 1).padStart(4, '0')}`;
+      finalCustomerNumber = await generateUniqueCustomerNumber();
       console.log(`📝 [AR] Generated customer number: ${finalCustomerNumber}`);
     }
 
@@ -292,10 +298,10 @@ const createCustomer = async (req, res) => {
         name,
         email: normalizedEmail,
         phone,
-        company,
+        companyName: company || req.body.companyName || null,
         customerType: customerType || 'Individual',
         taxId,
-        address: address || {},
+        address: typeof address === 'string' ? { street: address } : (address || {}),
         shippingAddress: shippingAddress || {},
         billingAddress: billingAddress || {},
         notes,
@@ -316,15 +322,30 @@ const createCustomer = async (req, res) => {
       }
     });
 
+    const openingAmount = roundMoney(receivableAmount ?? openingReceivable ?? 0);
+    if (openingAmount > 0) {
+      await setCustomerOpeningReceivable({
+        companyId,
+        userId,
+        customer,
+        amount: openingAmount,
+      });
+    }
+
+    const refreshed = await prisma.customer.findUnique({ where: { id: customer.id } });
     console.log(`✅ [AR] Customer created: ${customer.name}`);
 
-res.status(201).json({
+    res.status(201).json({
       success: true,
-      data: customer
+      data: {
+        ...(refreshed || customer),
+        openingReceivable: openingAmount,
+        receivableAmount: openingAmount,
+      }
     });
   } catch (error) {
     console.error('❌ [AR] Create customer error:', error);
-    res.status(500).json({
+    res.status(error.statusCode || 500).json({
       success: false,
       message: error.message
     });
@@ -351,6 +372,7 @@ const getCustomers = async (req, res) => {
         { name: { contains: search, mode: 'insensitive' } },
         { email: { contains: search, mode: 'insensitive' } },
         { phone: { contains: search, mode: 'insensitive' } },
+        { customerNumber: { contains: search, mode: 'insensitive' } },
       ];
     }
 
@@ -433,6 +455,11 @@ const getCustomers = async (req, res) => {
 
     const filterMode = String(req.query.filter || status || '').toLowerCase();
 
+    const openingMap = await getOpeningReceivableMap(
+      companyId,
+      customers.map((customer) => customer.id)
+    );
+
     let customersWithOutstanding = customers.map(customer => {
       const customerInvoices = invoices.filter(
         inv => inv.customerId === customer.id
@@ -443,16 +470,20 @@ const getCustomers = async (req, res) => {
         (sum, inv) => sum + inv.outstanding,
         0
       );
+      const openingReceivable = openingMap[customer.id] || 0;
 
       return {
         id: customer.id,
         name: customer.name,
         email: customer.email || '',
         phone: customer.phone || '',
+        customerNumber: customer.customerNumber || '',
         isActive: customer.isActive,
         totalAmount,
         paidAmount,
         outstandingAmount,
+        openingReceivable,
+        receivableAmount: openingReceivable,
         invoiceCount: customerInvoices.length,
         totalInvoices: customerInvoices.length,
         invoices: customerInvoices,
@@ -588,12 +619,15 @@ const getCustomer = async (req, res) => {
       0
     );
 
+    const openingReceivable = await getOpeningReceivableAmount(companyId, customer.id);
     const customerData = {
       ...customer,
       invoices,
       totalAmount,
       paidAmount,
       outstandingAmount,
+      openingReceivable,
+      receivableAmount: openingReceivable,
       invoiceCount: invoices.length
     };
 
@@ -1729,11 +1763,53 @@ const getAgedReceivables = async (req, res) => {
 };
 
 // ─── ✅ EXPORTS ──────────────────────────────────────────────────────
+const adjustCustomerReceivable = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const userId = req.user.id;
+    const companyId = req.user.companyId;
+    const amount = roundMoney(req.body.receivableAmount ?? req.body.openingReceivable ?? req.body.amount);
+
+    const customer = await prisma.customer.findFirst({
+      where: { id, companyId, isDeleted: false },
+    });
+    if (!customer) {
+      return res.status(404).json({ success: false, message: 'Customer not found' });
+    }
+
+    await setCustomerOpeningReceivable({
+      companyId,
+      userId,
+      customer,
+      amount,
+    });
+
+    const refreshed = await prisma.customer.findUnique({ where: { id } });
+    const openingReceivable = await getOpeningReceivableAmount(companyId, id);
+    res.status(200).json({
+      success: true,
+      message: 'Receivable amount updated',
+      data: {
+        ...(refreshed || customer),
+        openingReceivable,
+        receivableAmount: openingReceivable,
+      },
+    });
+  } catch (error) {
+    console.error('❌ [AR] Adjust receivable error:', error);
+    res.status(error.statusCode || 500).json({
+      success: false,
+      message: error.message,
+    });
+  }
+};
+
 module.exports = {
   createCustomer,
   getCustomers,
   getCustomer,
   updateCustomer,
+  adjustCustomerReceivable,
   deleteCustomer,
   createInvoice,
   getInvoices,

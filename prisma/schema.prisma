@@ -130,7 +130,7 @@ model Company {
   trialEndDate          DateTime? @map("trial_end_date")
   subscriptionStartDate DateTime? @map("subscription_start_date")
   subscriptionEndDate   DateTime? @map("subscription_end_date")
-  posMode               String    @default("retail") @map("pos_mode") // retail | restaurant
+  posMode               String    @default("retail") @map("pos_mode") // retail | restaurant | optical
   posModeConfigured     Boolean   @default(false) @map("pos_mode_configured")
   /// Isolated textile / manufacturing test tenant — never post live inventory here.
   isSandbox             Boolean   @default(false) @map("is_sandbox")
@@ -2572,6 +2572,8 @@ model Customer {
   tags  String[] @default([])
 
   preferences Json?
+  /// Optical shop: glasses/contact-lens Rx, frame details, exam history
+  opticalProfile Json? @map("optical_profile")
 
   createdBy String  @map("created_by")
   updatedBy String? @map("updated_by")
@@ -6839,6 +6841,10 @@ model ManufacturingBOM {
   backflushBasedOn                   String? @default("BOM") @map("backflush_based_on")
   operatingCost                      Float   @default(0) @map("operating_cost")
   rawMaterialCost                    Float   @default(0) @map("raw_material_cost")
+  labourCost                         Float   @default(0) @map("labour_cost")
+  machineCost                        Float   @default(0) @map("machine_cost")
+  overheadCost                       Float   @default(0) @map("overhead_cost")
+  plannedOverheadAmount              Float   @default(0) @map("planned_overhead_amount")
   fgBasedOperatingCost               Boolean @default(false) @map("fg_based_operating_cost")
   operatingCostPerBomQuantity        Float   @default(0) @map("operating_cost_per_bom_quantity")
   rmCostAsPer                        String? @default("Valuation Rate") @map("rm_cost_as_per")
@@ -6995,6 +7001,7 @@ model ManufacturingWorkCenter {
   shift             String?
   efficiency        Float   @default(100) @map("efficiency") // percentage
   costPerHour       Float   @default(0) @map("cost_per_hour")
+  labourHourRate    Float   @default(0) @map("labour_hour_rate")
   status            String  @default("Active") // Active | Inactive | Maintenance | Off
   description       String?
   notes             String?
@@ -7118,6 +7125,11 @@ model ManufacturingProductionOrder {
   inventoryPosted          Boolean   @default(false) @map("inventory_posted")
   description              String?
   notes                    String?
+  plannedCost              Float     @default(0) @map("planned_cost")
+  actualCost               Float     @default(0) @map("actual_cost")
+  unitCost                 Float     @default(0) @map("unit_cost")
+  fgCapitalizedValue       Float     @default(0) @map("fg_capitalized_value")
+  costingSnapshot          Json      @default("{}") @map("costing_snapshot")
 
   createdBy  String  @map("created_by")
   updatedBy  String? @map("updated_by")
@@ -7224,6 +7236,11 @@ model ManufacturingWorkOrder {
   isSubcontracted           Boolean   @default(false) @map("is_subcontracted")
   project                   String?
   operationRowId            Int?      @map("operation_row_id")
+  labourCost                Float     @default(0) @map("labour_cost")
+  machineCost               Float     @default(0) @map("machine_cost")
+  costingSnapshot           Json      @default("{}") @map("costing_snapshot")
+  costCorrectionReason      String?   @map("cost_correction_reason")
+  costCorrectionHistory     Json      @default("[]") @map("cost_correction_history")
 
   createdBy String  @map("created_by")
   updatedBy String? @map("updated_by")
@@ -14582,4 +14599,77 @@ model InventoryFifoRevision {
 
   @@index([postingId])
   @@map("inventory_fifo_revisions")
+}
+
+model ManufacturingProductionCost {
+  id                      String   @id @default(uuid())
+  companyId               String   @map("company_id")
+  productionOrderId       String?  @map("production_order_id")
+  category                String
+  description             String   @default("")
+  amount                  Float
+  postingDate             DateTime @map("posting_date")
+  vendorId                String?  @map("vendor_id")
+  vendorName              String   @default("") @map("vendor_name")
+  referenceNumber         String   @default("") @map("reference_number")
+  attachmentUrl           String   @default("") @map("attachment_url")
+  treatment               String   @default("direct")
+  allocationBasis         String   @default("quantity") @map("allocation_basis")
+  status                  String   @default("Draft")
+  sourceType              String   @default("manual") @map("source_type")
+  sourceId                String?  @map("source_id")
+  linkedExpenseId         String?  @map("linked_expense_id")
+  linkedPurchaseInvoiceId String?  @map("linked_purchase_invoice_id")
+  journalEntryId          String?  @map("journal_entry_id")
+  reversalJournalEntryId  String?  @map("reversal_journal_entry_id")
+  auditLog                Json     @default("[]") @map("audit_log")
+  createdBy               String   @map("created_by")
+  postedBy                String?  @map("posted_by")
+  postedAt                DateTime? @map("posted_at")
+  reversedBy              String?  @map("reversed_by")
+  reversedAt              DateTime? @map("reversed_at")
+  createdAt               DateTime @default(now()) @map("created_at")
+  updatedAt               DateTime @updatedAt @map("updated_at")
+  allocations             ManufacturingProductionCostAllocation[]
+
+  @@index([companyId, productionOrderId])
+  @@index([companyId, status])
+  @@index([linkedExpenseId])
+  @@index([linkedPurchaseInvoiceId])
+  @@map("manufacturing_production_costs")
+}
+
+model ManufacturingProductionCostAllocation {
+  id                String   @id @default(uuid())
+  companyId         String   @map("company_id")
+  costId            String   @map("cost_id")
+  productionOrderId String   @map("production_order_id")
+  basisValue        Float    @default(0) @map("basis_value")
+  percent           Float    @default(0)
+  amount            Float    @default(0)
+  createdAt         DateTime @default(now()) @map("created_at")
+  cost              ManufacturingProductionCost @relation(fields: [costId], references: [id], onDelete: Cascade)
+
+  @@unique([costId, productionOrderId])
+  @@index([companyId, productionOrderId])
+  @@map("manufacturing_production_cost_allocations")
+}
+
+model ManufacturingCostPosting {
+  id              String   @id @default(uuid())
+  companyId       String   @map("company_id")
+  productionOrderId String @map("production_order_id")
+  sourceType      String   @map("source_type")
+  sourceId        String   @map("source_id")
+  kind            String
+  amount          Float
+  postingKey      String   @map("posting_key")
+  journalEntryId  String?  @map("journal_entry_id")
+  status          String   @default("Posted")
+  createdBy       String   @map("created_by")
+  createdAt       DateTime @default(now()) @map("created_at")
+
+  @@unique([companyId, postingKey])
+  @@index([companyId, productionOrderId, status])
+  @@map("manufacturing_cost_postings")
 }

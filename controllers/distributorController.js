@@ -1,4 +1,5 @@
 const prisma = require("../prisma/client");
+const { getOpeningReceivableAmount } = require("../services/customerReceivableService");
 
 // Helper: Auto-generate Salesperson Number
 async function generateSalespersonNumber(companyId) {
@@ -901,6 +902,7 @@ exports.getCustomerAccount = async (req, res) => {
       }
     }
     totalOutstanding = round2(totalOutstanding);
+    const openingReceivable = await getOpeningReceivableAmount(companyId, customer.id);
 
     res.json({
       success: true,
@@ -908,6 +910,8 @@ exports.getCustomerAccount = async (req, res) => {
         customer: {
           id: customer.id,
           customerNumber: customer.customerNumber,
+          openingReceivable,
+          receivableAmount: openingReceivable,
           name: customer.name,
           email: customer.email,
           phone: customer.phone,
@@ -920,6 +924,7 @@ exports.getCustomerAccount = async (req, res) => {
           shippingAddress: customer.shippingAddress,
           billingAddress: customer.billingAddress,
           notes: customer.notes,
+          opticalProfile: customer.opticalProfile || null,
           creditLimit,
           creditTerms: customer.creditTerms,
           creditDays: customer.creditDays,

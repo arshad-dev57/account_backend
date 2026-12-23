@@ -516,7 +516,7 @@ async function createStockJournalEntry(tx, {
       entryNumber,
       date: postingDate || new Date(),
       description,
-      reference,
+      reference: String(reference || '').trim(),
       status: 'Posted',
       createdBy: userId,
       postedBy: userId,
@@ -588,7 +588,7 @@ async function postStockInAccounting(tx, params) {
   if (!creditAccount) return null;
 
   // Prefer business reference (WO / invoice). Keep movement id in description only.
-  const jeRef = reference?.trim() || null;
+  const jeRef = String(reference || '').trim();
   const moveTag = movementId ? ` [SM:${String(movementId).slice(0, 8)}]` : '';
 
   return createStockJournalEntry(tx, {
@@ -634,7 +634,7 @@ async function postStockOutAccounting(tx, params) {
     userId
   );
 
-  const jeRef = reference?.trim() || null;
+  const jeRef = String(reference || '').trim();
   const moveTag = movementId ? ` [SM:${String(movementId).slice(0, 8)}]` : '';
 
   return createStockJournalEntry(tx, {

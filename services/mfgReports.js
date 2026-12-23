@@ -60,7 +60,7 @@ function salesOrderLabel(ref, labels) {
   return labels.get(String(ref)) || String(ref);
 }
 
-function pack(report, doctype, columns, filterDefs, query, rows, dateBasis) {
+function pack(report, doctype, columns, filterDefs, query, rows, dateBasis, pagination) {
   const { from, to } = range(query);
   return {
     report,
@@ -77,9 +77,41 @@ function pack(report, doctype, columns, filterDefs, query, rows, dateBasis) {
       employeeId: null,
       department: null
     },
-    total: rows.length,
+    total: pagination?.total ?? rows.length,
+    limit: pagination?.limit ?? rows.length,
+    offset: pagination?.offset ?? 0,
     rows
   };
+}
+
+function pageParams(query, fallbackLimit = 25) {
+  const exportAll = String(query?.export || '') === '1';
+  const limit = exportAll
+    ? Math.min(Math.max(Number(query.limit) || 2000, 1), 2000)
+    : Math.min(Math.max(Number(query.limit) || fallbackLimit, 1), 200);
+  const offset = exportAll ? 0 : Math.max(Number(query.offset) || 0, 0);
+  return { limit, offset, exportAll };
+}
+
+async function salesOrderFilter(companyId, query) {
+  const salesOrderQuery = String(query.salesOrder || '').trim();
+  const customerQuery = String(query.customer || '').trim();
+  if (!salesOrderQuery && !customerQuery) return null;
+  const orders = await prisma.order.findMany({
+    where: {
+      companyId,
+      ...(salesOrderQuery ? { orderNumber: { contains: salesOrderQuery, mode: 'insensitive' } } : {}),
+      ...(customerQuery ? { customerName: { contains: customerQuery, mode: 'insensitive' } } : {})
+    },
+    select: { id: true, orderNumber: true }
+  });
+  const ids = orders.map((order) => order.id);
+  const numbers = orders.map((order) => order.orderNumber);
+  const or = [];
+  if (ids.length) or.push({ salesOrderReference: { in: ids } });
+  if (numbers.length) or.push({ salesOrderReference: { in: numbers } });
+  if (salesOrderQuery) or.push({ salesOrderReference: { contains: salesOrderQuery, mode: 'insensitive' } });
+  return or.length ? { OR: or } : { id: '__none__' };
 }
 
 function contains(query, key) {
@@ -779,88 +811,106 @@ const reports = {
       const item = contains(query, 'item');
       if (workOrder) where.orderNumber = workOrder;
       if (item) where.productName = item;
-      const orders = await prisma.manufacturingProductionOrder.findMany({
-        where,
-        include: {
-          bom: {
-            include: {
-              components: { include: { component: { select: { costPrice: true } } } }
-            }
+      const salesFilter = await salesOrderFilter(companyId, query);
+      if (salesFilter) Object.assign(where, salesFilter);
+      const { limit, offset } = pageParams(query);
+      const [total, orders] = await Promise.all([
+        prisma.manufacturingProductionOrder.count({ where }),
+        prisma.manufacturingProductionOrder.findMany({
+          where,
+          select: {
+            id: true,
+            orderNumber: true,
+            salesOrderReference: true,
+            productName: true,
+            status: true,
+            plannedQuantity: true,
+            producedQuantity: true
           },
-          routing: {
-            include: {
-              operations: {
-                include: {
-                  workCenter: { select: { costPerHour: true } },
-                  machine: { select: { hourlyOperatingCost: true } }
-                }
-              }
-            }
-          },
-          materialIssues: { include: { component: { select: { costPrice: true } } } },
-          materialReservations: {
-            include: {
-              component: { select: { costPrice: true } },
-              materialIssues: true
-            }
-          },
-          workOrders: {
-            include: {
-              workCenter: { select: { costPerHour: true } },
-              machine: { select: { hourlyOperatingCost: true } }
-            }
-          },
-          scraps: { select: { cost: true } }
-        },
-        orderBy: { startDate: 'asc' },
-        take: 200
-      });
+          orderBy: [{ createdAt: 'desc' }, { orderNumber: 'desc' }],
+          take: limit,
+          skip: offset
+        })
+      ]);
       const labels = await labelSalesOrders(companyId, orders.map((order) => order.salesOrderReference));
-      const salesOrderQuery = String(query.salesOrder || '').trim().toLowerCase();
-      const customerQuery = String(query.customer || '').trim().toLowerCase();
-      return orders.map((order) => {
-        const cost = workflow.orderCostBreakdown(order);
-        const issued = (order.materialIssues || []).some(
-          (issue) => String(issue.status) !== 'Returned' && Number(issue.issuedQuantity || 0) > 0
-        );
-        const bomQty = Number(order.bom?.quantity || 1) || 1;
-        const scale = Number(order.plannedQuantity || 0) / bomQty;
-        let material = money(cost.materialCost);
-        let operating = money(Number(cost.laborCost || 0) + Number(cost.machineCost || 0));
-        if (!issued && order.bom) {
-          const raw = Number(order.bom.rawMaterialCost || 0);
-          const storedOperating = Number(order.bom.operatingCost || 0);
-          if (!material && raw > 0) material = money(raw * scale);
-          if (!operating && storedOperating > 0) operating = money(storedOperating * scale);
-          if (!material && !operating && Number(order.bom.totalEstimatedCost || 0) > 0) {
-            material = money(Number(order.bom.totalEstimatedCost) * scale);
-          }
-        }
-        const overhead = money(cost.overhead);
-        const scrap = money(cost.additionalCost);
-        const total = money(material + operating + overhead + scrap);
-        const made = Number(order.producedQuantity || 0);
-        const unitQty = made > 0 ? made : Number(order.plannedQuantity || 0);
-        return {
+      const costing = require('./mfgCostingService');
+      const rows = [];
+      for (const order of orders) {
+        const { snapshot } = await costing.buildWorkOrderCosting(prisma, companyId, order.id, { persist: false });
+        rows.push({
           orderNumber: order.orderNumber,
           salesOrder: salesOrderLabel(order.salesOrderReference, labels),
           productName: order.productName,
           status: order.status,
           plannedQuantity: order.plannedQuantity,
-          producedQuantity: made,
-          materialCost: material,
-          operatingCost: operating,
-          overhead,
-          additionalCost: scrap,
-          totalCost: total,
-          unitCost: unitQty > 0 ? money(total / unitQty) : total,
-          costBasis: issued ? 'Issued materials' : 'BOM estimate'
-        };
-      }).filter((row) => {
-        if (salesOrderQuery && !String(row.salesOrder).toLowerCase().includes(salesOrderQuery)) return false;
-        if (customerQuery && !String(row.salesOrder).toLowerCase().includes(customerQuery)) return false;
-        return true;
+          producedQuantity: Number(order.producedQuantity || 0),
+          materialCost: snapshot.materialCost,
+          operatingCost: money(Number(snapshot.labourCost || 0) + Number(snapshot.machineCost || 0)),
+          overhead: snapshot.overhead,
+          additionalCost: snapshot.additionalCost,
+          totalCost: snapshot.actualCost,
+          unitCost: snapshot.unitCost,
+          costBasis: snapshot.incomplete ? 'Incomplete rates' : 'Actual consumption and Job Cards'
+        });
+      }
+      return { rows, total, limit, offset };
+    }
+  },
+
+  'cost-breakdown': {
+    doctype: 'Cost Breakdown',
+    dateBasis: 'Planned start date',
+    filterDefs: [
+      ...workOrderSummaryFilters(),
+      { key: 'workOrderId', label: 'Work Order Id', type: 'text' }
+    ],
+    columns: [
+      { key: 'orderNumber', label: 'Work Order' },
+      { key: 'category', label: 'Category' },
+      { key: 'planned', label: 'Planned', type: 'currency' },
+      { key: 'actual', label: 'Actual', type: 'currency' },
+      { key: 'variance', label: 'Variance', type: 'currency' },
+      { key: 'quantity', label: 'Quantity/Hours', type: 'number' },
+      { key: 'rate', label: 'Rate', type: 'currency' },
+      { key: 'formula', label: 'Formula' },
+      { key: 'sourceDocument', label: 'Source Document' }
+    ],
+    async build(companyId, query) {
+      const costing = require('./mfgCostingService');
+      const workOrder = String(query.workOrder || query.workOrderId || '').trim();
+      const orders = await prisma.manufacturingProductionOrder.findMany({
+        where: {
+          companyId,
+          ...(workOrder
+            ? { OR: [{ id: workOrder }, { orderNumber: { contains: workOrder, mode: 'insensitive' } }] }
+            : {})
+        },
+        orderBy: { startDate: 'desc' },
+        take: workOrder ? 5 : 50
       });
+      const rows = [];
+      for (const order of orders) {
+        const { snapshot } = await costing.buildWorkOrderCosting(prisma, companyId, order.id, { persist: false });
+        for (const line of snapshot.breakdown || []) {
+          rows.push({
+            orderNumber: order.orderNumber,
+            ...line
+          });
+        }
+        rows.push({
+          orderNumber: order.orderNumber,
+          category: 'Total / good unit',
+          planned: snapshot.plannedCost,
+          actual: snapshot.actualCost,
+          variance: snapshot.variance,
+          quantity: snapshot.goodQuantity || order.plannedQuantity,
+          rate: snapshot.unitCost,
+          formula: 'Actual production cost / good finished quantity',
+          sourceDocument: order.orderNumber,
+          sourcePath: `/manufacturing/manufacturing/work-order/${order.id}`
+        });
+      }
+      return rows;
     }
   },
 
@@ -902,8 +952,11 @@ async function runReport(name, companyId, query = {}) {
     error.status = 404;
     throw error;
   }
-  const rows = await def.build(companyId, query);
-  return pack(name, def.doctype, def.columns, def.filterDefs, query, rows, def.dateBasis || '');
+  const built = await def.build(companyId, query);
+  if (built && Array.isArray(built.rows)) {
+    return pack(name, def.doctype, def.columns, def.filterDefs, query, built.rows, def.dateBasis || '', built);
+  }
+  return pack(name, def.doctype, def.columns, def.filterDefs, query, built, def.dateBasis || '');
 }
 
 function reportNames() {

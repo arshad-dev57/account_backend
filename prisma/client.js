@@ -86,6 +86,15 @@ function hasPurchaseCreditNote(client) {
   return Boolean(client?.purchaseCreditNote && typeof client.purchaseCreditNote.findMany === 'function');
 }
 
+function customerModelHasOpticalProfile(client) {
+  try {
+    const fields = client?.customer?.fields;
+    return Boolean(fields && Object.prototype.hasOwnProperty.call(fields, 'opticalProfile'));
+  } catch {
+    return false;
+  }
+}
+
 function clientSchemaIsCurrent(client) {
   return (
     userModelHasAssignedTerminal(client) &&
@@ -96,7 +105,8 @@ function clientSchemaIsCurrent(client) {
     hasInventoryImportModels(client) &&
     tradingCustomerPriceHasPriceList(client) &&
     importPoItemHasHsCode(client) &&
-    hasPurchaseCreditNote(client)
+    hasPurchaseCreditNote(client) &&
+    customerModelHasOpticalProfile(client)
   );
 }
 

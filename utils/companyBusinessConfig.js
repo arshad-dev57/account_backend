@@ -7,6 +7,7 @@ const OPERATIONAL_BUSINESS_TYPES = [
   'Trading',
   'Manufacturing',
   'Retail',
+  'Optical',
   'Distribution',
   'Services',
   'Other',

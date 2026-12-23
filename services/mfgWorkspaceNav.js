@@ -35,6 +35,7 @@ const workspaces = [
           { kind: 'report', label: 'Work Order Summary', report: 'work-order-summary' },
           { kind: 'report', label: 'Job Card Summary', report: 'job-card-summary' },
           { kind: 'report', label: 'Job Costing', report: 'job-costing' },
+          { kind: 'report', label: 'Cost Breakdown', report: 'cost-breakdown' },
           { kind: 'report', label: 'BOM Operations Time', report: 'bom-operations-time' },
           { kind: 'report', label: 'Production Analytics', report: 'production-analytics' },
           { kind: 'report', label: 'Work Order Consumed Materials', report: 'work-order-consumed-materials' },

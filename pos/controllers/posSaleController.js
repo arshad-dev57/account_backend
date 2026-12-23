@@ -420,7 +420,11 @@ const searchProducts = async (req, res) => {
         where: {
           companyId,
           locationId: resolvedLocationId,
-          currentStock: { gt: 0 },
+          OR: [
+            { currentStock: { gt: 0 } },
+            { product: { isActive: true, trackInventory: false } },
+            { product: { isActive: true, itemType: 'MENU_ITEM' } },
+          ],
         },
         select: {
           productId: true,
@@ -483,6 +487,10 @@ const searchProducts = async (req, res) => {
           mainImage: true,
           categoryId: true,
           categoryName: true,
+          brandName: true,
+          tags: true,
+          showInPos: true,
+          itemType: true,
           taxRate: true,
           stockUnitName: true,
           purchaseUnitName: true,

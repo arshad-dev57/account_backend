@@ -1,6 +1,14 @@
 // warehouse/controller/customerController.js - COMPLETE CORRECTED
 
 const prisma = require('../../prisma/client');
+const { sanitizeOpticalProfile } = require('../../utils/opticalProfile');
+const {
+  generateUniqueCustomerNumber,
+  setCustomerOpeningReceivable,
+  attachOpeningReceivable,
+  attachOpeningReceivables,
+  roundMoney,
+} = require('../../services/customerReceivableService');
 
 function normalizeEmail(email) {
   if (!email || typeof email !== 'string') return null;
@@ -27,43 +35,14 @@ function normalizeCustomers(list) {
   return list.map(normalizeCustomer);
 }
 
-/**
- * customer_number is globally unique (not per-company).
- * Compute next CUST-##### from the true max across all customers.
- */
-async function generateUniqueCustomerNumber(maxAttempts = 5) {
-  for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    const lastCustomer = await prisma.customer.findFirst({
-      where: { customerNumber: { startsWith: 'CUST-' } },
-      orderBy: { customerNumber: 'desc' },
-      select: { customerNumber: true }
-    });
-
-    let nextNumber = 1;
-    if (lastCustomer?.customerNumber) {
-      const lastNum = parseInt(
-        String(lastCustomer.customerNumber).replace(/^CUST-/i, ''),
-        10
-      );
-      if (Number.isFinite(lastNum) && lastNum > 0) {
-        nextNumber = lastNum + 1 + attempt;
-      }
-    } else {
-      nextNumber = 1 + attempt;
-    }
-
-    const customerNumber = `CUST-${String(nextNumber).padStart(5, '0')}`;
-
-    const exists = await prisma.customer.findFirst({
-      where: { customerNumber },
-      select: { id: true }
-    });
-    if (!exists) return customerNumber;
+const getNextCustomerNumber = async (req, res) => {
+  try {
+    const customerNumber = await generateUniqueCustomerNumber();
+    res.status(200).json({ success: true, data: { customerNumber } });
+  } catch (error) {
+    res.status(500).json({ success: false, message: 'Failed to generate customer ID', error: error.message });
   }
-
-  // Fallback when concurrent creates race on padded sequence
-  return `CUST-${Date.now().toString().slice(-8)}`;
-}
+};
 
 const getCustomers = async (req, res) => {
   try {
@@ -136,10 +115,11 @@ const getCustomers = async (req, res) => {
       where: { companyId, isActive: true, isDeleted: false },
     });
     const stats = { total: allActive };
+    const withReceivable = await attachOpeningReceivables(customers, companyId);
 
     res.status(200).json({
       success: true,
-      data: normalizeCustomers(customers),
+      data: normalizeCustomers(withReceivable),
       stats,
       pagination: {
         page: pageNum, limit: limitNum, total,
@@ -180,9 +160,10 @@ const getCustomerById = async (req, res) => {
       select: { id: true, orderNumber: true, orderDate: true, grandTotal: true, orderStatus: true, paymentStatus: true }
     });
 
+    const withReceivable = await attachOpeningReceivable({ ...customer, recentOrders: orders }, companyId);
     res.status(200).json({
       success: true,
-      data: normalizeCustomer({ ...customer, recentOrders: orders }),
+      data: normalizeCustomer(withReceivable),
     });
   } catch (error) {
     res.status(500).json({ success: false, message: 'Failed to fetch customer', error: error.message });
@@ -215,8 +196,8 @@ const createCustomer = async (req, res) => {
     const {
       name, email, phone, company, customerType, taxId,
       address, shippingAddress, billingAddress, status,
-      loyaltyPoints, notes, tags, preferences,
-      creditLimit, creditTerms
+      loyaltyPoints, notes, tags, preferences, opticalProfile,
+      creditLimit, creditTerms, receivableAmount, openingReceivable
     } = req.body;
 
     const userId = req.user.id;
@@ -278,6 +259,7 @@ const createCustomer = async (req, res) => {
             notes: notes || '',
             tags: tags || [],
             preferences: preferences || {},
+            opticalProfile: sanitizeOpticalProfile(opticalProfile),
             creditLimit: creditLimit || 0,
             creditTerms: creditTerms || 'Net 30',
             createdBy: userId,
@@ -300,10 +282,22 @@ const createCustomer = async (req, res) => {
 
     if (!customer) throw lastError;
 
+    const openingAmount = roundMoney(receivableAmount ?? openingReceivable ?? 0);
+    if (openingAmount > 0) {
+      await setCustomerOpeningReceivable({
+        companyId,
+        userId,
+        customer,
+        amount: openingAmount,
+      });
+      customer = await prisma.customer.findUnique({ where: { id: customer.id } });
+    }
+
+    const withReceivable = await attachOpeningReceivable(customer, companyId);
     res.status(201).json({
       success: true,
       message: 'Customer created successfully',
-      data: normalizeCustomer(customer),
+      data: normalizeCustomer(withReceivable),
     });
   } catch (error) {
     console.error('Create customer error:', error);
@@ -322,7 +316,11 @@ const createCustomer = async (req, res) => {
         message: `A customer with this ${field} already exists`
       });
     }
-    res.status(500).json({ success: false, message: 'Failed to create customer', error: error.message });
+    res.status(error.statusCode || 500).json({
+      success: false,
+      message: error.message || 'Failed to create customer',
+      error: error.message,
+    });
   }
 };
 
@@ -346,7 +344,8 @@ const updateCustomer = async (req, res) => {
     const {
       name, email, phone, company, customerType, taxId,
       address, shippingAddress, billingAddress, status,
-      loyaltyPoints, notes, tags, preferences, totalOrders, totalSpent, lastOrderDate
+      loyaltyPoints, notes, tags, preferences, opticalProfile, totalOrders, totalSpent, lastOrderDate,
+      receivableAmount, openingReceivable
     } = req.body;
 
     if (email && email !== customer.email) {
@@ -401,6 +400,9 @@ const updateCustomer = async (req, res) => {
         notes: notes !== undefined ? notes : customer.notes,
         tags: tags || customer.tags,
         preferences: preferences || customer.preferences,
+        opticalProfile: opticalProfile !== undefined
+          ? sanitizeOpticalProfile(opticalProfile, customer.opticalProfile)
+          : customer.opticalProfile,
         totalOrders: newTotalOrders,
         totalSpent: newTotalSpent,
         averageOrderValue: newTotalOrders > 0 ? newTotalSpent / newTotalOrders : 0,
@@ -409,13 +411,28 @@ const updateCustomer = async (req, res) => {
       }
     });
 
+    if (receivableAmount !== undefined || openingReceivable !== undefined) {
+      await setCustomerOpeningReceivable({
+        companyId,
+        userId,
+        customer: updated,
+        amount: roundMoney(receivableAmount ?? openingReceivable ?? 0),
+      });
+    }
+
+    const refreshed = await prisma.customer.findUnique({ where: { id } });
+    const withReceivable = await attachOpeningReceivable(refreshed, companyId);
     res.status(200).json({
       success: true,
       message: 'Customer updated successfully',
-      data: normalizeCustomer(updated),
+      data: normalizeCustomer(withReceivable),
     });
   } catch (error) {
-    res.status(500).json({ success: false, message: 'Failed to update customer', error: error.message });
+    res.status(error.statusCode || 500).json({
+      success: false,
+      message: error.message || 'Failed to update customer',
+      error: error.message,
+    });
   }
 };
 
@@ -548,14 +565,17 @@ const searchCustomers = async (req, res) => {
         customerType: true,
         status: true,
         outstandingBalance: true,
-        address: true
+        address: true,
+        opticalProfile: true,
+        notes: true
       }
     });
 
+    const withReceivable = await attachOpeningReceivables(customers, companyId);
     res.status(200).json({ 
       success: true, 
-      data: normalizeCustomers(customers), 
-      count: customers.length 
+      data: normalizeCustomers(withReceivable), 
+      count: withReceivable.length 
     });
   } catch (error) {
     console.error('Search customers error:', error);
@@ -695,6 +715,7 @@ module.exports = {
   getCustomers, 
   getCustomerById, 
   getCustomerByNumber,
+  getNextCustomerNumber,
   createCustomer, 
   updateCustomer, 
   deleteCustomer,

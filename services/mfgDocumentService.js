@@ -207,6 +207,42 @@ async function findLink(companyId, target, value, byColumn = false) {
   return client.findFirst({ where, select: selectFor(target) }).catch(() => null);
 }
 
+function prismaModelMeta(delegateName) {
+  try {
+    const { Prisma } = require('@prisma/client');
+    const pascal = String(delegateName || '');
+    const modelName = pascal ? pascal[0].toUpperCase() + pascal.slice(1) : '';
+    return (Prisma.dmmf?.datamodel?.models || []).find((model) => model.name === modelName) || null;
+  } catch {
+    return null;
+  }
+}
+
+function isSearchableColumn(delegateName, column) {
+  const model = prismaModelMeta(delegateName);
+  if (!model) return true;
+  const field = (model.fields || []).find((item) => item.name === column);
+  return Boolean(field && field.kind === 'scalar' && field.type === 'String');
+}
+
+async function resolveJsonTableLinks(def, data, companyId) {
+  for (const field of def.fields || []) {
+    if (field.t !== 'table' || def.children?.[field.n]) continue;
+    const rows = Array.isArray(data[field.n]) ? data[field.n] : null;
+    if (!rows) continue;
+    for (const row of rows) {
+      for (const rf of field.rows || []) {
+        if (rf.t !== 'link' || !row?.[rf.n]) continue;
+        const target = linkTarget(rf.o);
+        if (!target) continue;
+        const found = (await findLink(companyId, target, row[rf.n])) || (await findLink(companyId, target, row[rf.n], true));
+        if (!found) throw new HttpError(400, `${rf.l}: "${row[rf.n]}" was not found`);
+        row[rf.n] = found.id;
+      }
+    }
+  }
+}
+
 function dateFilterField(def) {
   return (def.fields || []).find(
     (field) => (field.t === 'date' || field.t === 'datetime') && modelHasColumn(def.model, field.n)
@@ -388,22 +424,30 @@ async function componentRate(companyId, bom, component, cache) {
   return posted || sourced;
 }
 
+async function findWorkCenter(companyId, value, cache) {
+  const key = String(value || '').trim();
+  if (!key) return null;
+  if (cache.workstations.has(key)) return cache.workstations.get(key);
+  const select = { id: true, costPerHour: true, labourHourRate: true, workstationTypeId: true, name: true };
+  let workstation = await prisma.manufacturingWorkCenter.findFirst({
+    where: { id: key, companyId },
+    select
+  });
+  if (!workstation) {
+    workstation = await prisma.manufacturingWorkCenter.findFirst({
+      where: { name: { equals: key, mode: 'insensitive' }, companyId },
+      select
+    });
+  }
+  cache.workstations.set(key, workstation);
+  if (workstation?.id) cache.workstations.set(workstation.id, workstation);
+  return workstation;
+}
+
 async function workstationRate(companyId, operation, cache) {
   const workstationId = String(operation.workstation || '');
   const typeId = String(operation.workstationType || '');
-  let workstation = null;
-  if (workstationId) {
-    if (!cache.workstations.has(workstationId)) {
-      cache.workstations.set(
-        workstationId,
-        await prisma.manufacturingWorkCenter.findFirst({
-          where: { id: workstationId, companyId },
-          select: { id: true, costPerHour: true, workstationTypeId: true }
-        })
-      );
-    }
-    workstation = cache.workstations.get(workstationId);
-  }
+  const workstation = await findWorkCenter(companyId, workstationId, cache);
   const resolvedTypeId = typeId || workstation?.workstationTypeId || '';
   let type = null;
   if (resolvedTypeId) {
@@ -412,13 +456,52 @@ async function workstationRate(companyId, operation, cache) {
         resolvedTypeId,
         await prisma.manufacturingWorkstationType.findFirst({
           where: { id: resolvedTypeId, companyId },
-          select: { id: true, hourRate: true }
+          select: {
+            id: true,
+            hourRate: true,
+            hourRateLabour: true,
+            hourRateElectricity: true,
+            hourRateConsumable: true,
+            hourRateRent: true
+          }
         })
       );
     }
     type = cache.workstationTypes.get(resolvedTypeId);
   }
   return Number(workstation?.costPerHour || 0) || Number(type?.hourRate || 0);
+}
+
+async function workstationSplitRates(companyId, operation, cache) {
+  const calc = require('./mfgCostingCalc');
+  const workstationId = String(operation.workstation || '');
+  const typeId = String(operation.workstationType || '');
+  const workstation = await findWorkCenter(companyId, workstationId, cache);
+  const resolvedTypeId = typeId || workstation?.workstationTypeId || '';
+  let type = null;
+  if (resolvedTypeId) {
+    if (!cache.workstationTypes.has(resolvedTypeId)) {
+      cache.workstationTypes.set(
+        resolvedTypeId,
+        await prisma.manufacturingWorkstationType.findFirst({
+          where: { id: resolvedTypeId, companyId },
+          select: {
+            id: true,
+            hourRate: true,
+            hourRateLabour: true,
+            hourRateElectricity: true,
+            hourRateConsumable: true,
+            hourRateRent: true
+          }
+        })
+      );
+    }
+    type = cache.workstationTypes.get(resolvedTypeId);
+  }
+  const settingsRow = await prisma.manufacturingSetting.findUnique({ where: { companyId } }).catch(() => null);
+  const labour = calc.resolveLabourRate({ workCenter: workstation, workstationType: type, settings: settingsRow?.settings || {} });
+  const machine = calc.resolveMachineRate({ workCenter: workstation, workstationType: type });
+  return { labour, machine, workstation, type };
 }
 
 async function defaultBomForProduct(companyId, productId, cache) {
@@ -525,13 +608,27 @@ async function applyBomCosting(bom, components, companyId, options = {}) {
   }
 
   const pricedOperations = [];
+  const plannedWarnings = [];
   for (const operation of operations) {
-    const hourRate = await workstationRate(companyId, operation, cache);
+    const split = await workstationSplitRates(companyId, operation, cache);
+    const hourRate = money4(Number(split.labour.rate || 0) + Number(split.machine.rate || 0)) || await workstationRate(companyId, operation, cache);
     const mins = Number(operation.timeInMins || 0);
+    const hours = mins / 60;
+    if (mins > 0 && split.labour.missing) {
+      plannedWarnings.push(`${operation.operation || 'Operation'}: labour rate is missing. Set Labour Hour Rate on the Workstation, Workstation Type, or Manufacturing Settings.`);
+    }
+    if (mins > 0 && split.machine.missing) plannedWarnings.push(`${operation.operation || 'Operation'}: machine rate is missing`);
     pricedOperations.push({
       ...operation,
+      workstation: split.workstation?.id || operation.workstation,
       hourRate,
-      operatingCost: money4((mins / 60) * hourRate)
+      labourHourRate: split.labour.rate,
+      machineHourRate: split.machine.rate,
+      labourRateSource: split.labour.source,
+      machineRateSource: split.machine.source,
+      labourCost: money4(hours * split.labour.rate),
+      machineCost: money4(hours * split.machine.rate),
+      operatingCost: money4(hours * hourRate)
     });
   }
 
@@ -544,8 +641,24 @@ async function applyBomCosting(bom, components, companyId, options = {}) {
   const rawMaterialCost = money4(pricedComponents.reduce((sum, row) => sum + Number(row.estimatedCost || 0), 0));
   let operatingCost = money4(pricedOperations.reduce((sum, row) => sum + Number(row.operatingCost || 0), 0));
   if (next.fgBasedOperatingCost) operatingCost = money4(next.operatingCostPerBomQuantity);
+  const labourCost = money4(pricedOperations.reduce((sum, row) => sum + Number(row.labourCost || 0), 0));
+  const machineCost = money4(pricedOperations.reduce((sum, row) => sum + Number(row.machineCost || 0), 0));
+  const settingsRow = await prisma.manufacturingSetting.findUnique({ where: { companyId } }).catch(() => null);
+  const calc = require('./mfgCostingCalc');
+  const overhead = calc.plannedOverhead({
+    labour: labourCost,
+    machine: machineCost,
+    labourHours: pricedOperations.reduce((sum, row) => sum + Number(row.timeInMins || 0) / 60, 0),
+    settings: settingsRow?.settings || {},
+    bomAmount: next.plannedOverheadAmount
+  });
   const secondaryItemsCost = money4(secondaryItems.reduce((sum, row) => sum + Number(row.amount || 0), 0));
-  const totalEstimatedCost = money4(Math.max(0, rawMaterialCost + operatingCost - secondaryItemsCost));
+  const totalEstimatedCost = money4(Math.max(0, rawMaterialCost + operatingCost + overhead.amount - secondaryItemsCost));
+  for (const row of pricedComponents) {
+    if (Number(row.quantity || 0) > 0 && !(Number(row.rate) > 0)) {
+      plannedWarnings.push(`${row.componentName || 'Material'}: valuation rate is missing`);
+    }
+  }
   const costAllocationPer = 100;
   const costAllocation = totalEstimatedCost;
   const processLossQty = money4(bomQty * ((Number(next.processLossPercentage) || 0) / 100));
@@ -568,12 +681,18 @@ async function applyBomCosting(bom, components, companyId, options = {}) {
     components: pricedComponents,
     rawMaterialCost,
     operatingCost,
+    labourCost,
+    machineCost,
+    overheadCost: overhead.amount,
     secondaryItemsCost,
     totalEstimatedCost,
     costAllocationPer,
     costAllocation,
     processLossQty,
-    explodedItems
+    explodedItems,
+    plannedCostWarnings: plannedWarnings,
+    plannedCostIncomplete: plannedWarnings.length > 0,
+    plannedCostNote: 'BOM planned cost is an estimate. It is not actual stock consumption or finished-goods valuation. Labour uses Workstation / Workstation Type / Settings rates. Factory overhead uses the BOM amount when entered, otherwise Manufacturing Settings.'
   };
 }
 
@@ -759,11 +878,14 @@ async function validateAndBuild(def, body, companyId, currentId) {
     childPayload[tableName] = mapped;
   }
 
+  await resolveJsonTableLinks(def, data, companyId);
+
   if (def.model === 'manufacturingBOM') {
     const costed = await applyBomCosting(
       { ...body, ...data, id: currentId || body?.id },
       childPayload.components || [],
-      companyId
+      companyId,
+      { refreshRates: true }
     );
     childPayload.components = costed.components;
     data.uom = costed.uom || data.uom;
@@ -771,6 +893,9 @@ async function validateAndBuild(def, body, companyId, currentId) {
     data.secondaryItems = costed.secondaryItems;
     data.rawMaterialCost = costed.rawMaterialCost;
     data.operatingCost = costed.operatingCost;
+    data.labourCost = costed.labourCost;
+    data.machineCost = costed.machineCost;
+    data.overheadCost = costed.overheadCost;
     data.secondaryItemsCost = costed.secondaryItemsCost;
     data.totalEstimatedCost = costed.totalEstimatedCost;
     data.costAllocationPer = costed.costAllocationPer;
@@ -1127,10 +1252,17 @@ async function decorate(def, rows, companyId) {
       row.uom = costed.uom || row.uom;
       row.operations = costed.operations;
       row.secondaryItems = costed.secondaryItems;
+      row.plannedOverheadAmount = Number(row.plannedOverheadAmount || costed.plannedOverheadAmount || 0);
       row.rawMaterialCost = costed.rawMaterialCost;
       row.operatingCost = costed.operatingCost;
+      row.labourCost = costed.labourCost;
+      row.machineCost = costed.machineCost;
+      row.overheadCost = costed.overheadCost;
       row.secondaryItemsCost = costed.secondaryItemsCost;
       row.totalEstimatedCost = costed.totalEstimatedCost;
+      row.plannedCostWarnings = costed.plannedCostWarnings;
+      row.plannedCostIncomplete = costed.plannedCostIncomplete;
+      row.plannedCostNote = costed.plannedCostNote;
       row.costAllocationPer = costed.costAllocationPer;
       row.costAllocation = costed.costAllocation;
       row.processLossQty = costed.processLossQty;
@@ -1151,6 +1283,46 @@ async function decorate(def, rows, companyId) {
   }
   if (def.model === 'manufacturingProductionOrder') {
     await attachWorkOrderMaterials(out, companyId);
+    const costing = require('./mfgCostingService');
+    for (const row of out) {
+      try {
+        const built = await costing.buildWorkOrderCosting(prisma, companyId, row.id, { persist: false });
+        row.costing = built.snapshot;
+        row.plannedCost = built.snapshot.plannedCost;
+        row.actualCost = built.snapshot.actualCost;
+        row.unitCost = built.snapshot.unitCost;
+      } catch (error) {
+        row.costing = { warnings: [error.message], incomplete: true };
+      }
+    }
+  }
+  if (def.model === 'manufacturingWorkOrder') {
+    const calc = require('./mfgCostingCalc');
+    for (const row of out) {
+      const workCenter = row.workCenterId
+        ? await prisma.manufacturingWorkCenter.findFirst({ where: { id: row.workCenterId, companyId } })
+        : null;
+      const machine = row.machineId
+        ? await prisma.manufacturingMachine.findFirst({ where: { id: row.machineId, companyId } })
+        : null;
+      const employee = row.employeeId
+        ? await prisma.hrEmployee.findFirst({ where: { id: row.employeeId, companyId }, select: { id: true, salary: true, firstName: true, lastName: true } })
+        : null;
+      const typeId = row.workstationType || workCenter?.workstationTypeId;
+      const workstationType = typeId
+        ? await prisma.manufacturingWorkstationType.findFirst({ where: { id: String(typeId), companyId } })
+        : null;
+      const settings = await prisma.manufacturingSetting.findUnique({ where: { companyId } }).catch(() => null);
+      row.operationCosting = calc.jobCardCost(row, {
+        employee,
+        workstationType,
+        workCenter,
+        machine,
+        settings: settings?.settings || {}
+      });
+      row.labourCost = row.operationCosting.labourCost;
+      row.machineCost = row.operationCosting.machineCost;
+    }
   }
   void companyId;
   return out;
@@ -1179,12 +1351,10 @@ async function options(target, req, query = {}) {
     where = { OR: [{ companyId }, { companyId: null }] };
   }
   if (query.search) {
-    const searchOr = [
-      { [link.column]: { contains: String(query.search), mode: 'insensitive' } },
-      ...(link.extraCols || []).map((col) => ({
-        [col]: { contains: String(query.search), mode: 'insensitive' }
-      }))
-    ];
+    const searchCols = [link.column, ...(link.extraCols || [])].filter((col) => isSearchableColumn(link.model, col));
+    const searchOr = (searchCols.length ? searchCols : [link.column]).map((col) => ({
+      [col]: { contains: String(query.search), mode: 'insensitive' }
+    }));
     if (where.OR) {
       where = { AND: [{ OR: where.OR }, { OR: searchOr }] };
     } else {
@@ -1550,6 +1720,25 @@ async function update(resource, id, req, body = {}) {
   if (resource === 'job-card' && data.status && data.status !== existing.status) {
     delete data.status;
   }
+  if (resource === 'job-card' && ['Completed', 'Cancelled'].includes(existing.status)) {
+    const logsChanged = JSON.stringify(body.timeLogs || existing.timeLogs) !== JSON.stringify(existing.timeLogs);
+    if (logsChanged && !String(body.costCorrectionReason || '').trim()) {
+      throw new HttpError(400, 'A correction reason is required to change completed Job Card time');
+    }
+    if (logsChanged) {
+      data.costCorrectionReason = String(body.costCorrectionReason).trim();
+      const history = Array.isArray(existing.costCorrectionHistory) ? existing.costCorrectionHistory : [];
+      data.costCorrectionHistory = [
+        ...history,
+        {
+          at: new Date().toISOString(),
+          by: userIdOf(req),
+          reason: data.costCorrectionReason,
+          previousTimeLogs: existing.timeLogs
+        }
+      ];
+    }
+  }
 
   // Drop keys Prisma rejects (e.g. BOM-only rollups accidentally attached to Job Card).
   for (const key of Object.keys(data)) {
@@ -1746,16 +1935,19 @@ async function runAction(resource, id, key, req, body = {}) {
     const mins = Math.max(0, (end.getTime() - start.getTime()) / 60000);
     const prevLogs = Array.isArray(row.timeLogs) ? row.timeLogs : [];
     const minsRounded = Math.round(mins * 100) / 100;
-    patch.timeLogs = [
-      ...prevLogs,
-      {
-        fromTime: start.toISOString(),
-        toTime: end.toISOString(),
-        timeInMins: minsRounded,
-        completedQty: qty
-      }
-    ];
-    patch.totalTimeInMins = Math.round((Number(row.totalTimeInMins || 0) + mins) * 100) / 100;
+    patch.timeLogs = prevLogs.length
+      ? prevLogs
+      : [
+          {
+            fromTime: start.toISOString(),
+            toTime: end.toISOString(),
+            timeInMins: minsRounded,
+            completedQty: qty
+          }
+        ];
+    patch.totalTimeInMins = prevLogs.length
+      ? Math.round(Number(row.totalTimeInMins || 0) * 100) / 100
+      : Math.round((Number(row.totalTimeInMins || 0) + mins) * 100) / 100;
   }
   if (resource === 'job-card' && action.key === 'start') {
     const planned = Number(row.plannedQuantity || 0);
@@ -1763,6 +1955,18 @@ async function runAction(resource, id, key, req, body = {}) {
   }
 
   const updated = await client.update({ where: { id: row.id }, data: patch, include: def.include || undefined });
+  if (resource === 'job-card' && (action.key === 'complete' || action.key === 'cancel') && updated.productionOrderId) {
+    const costing = require('./mfgCostingService');
+    await prisma.$transaction(async (tx) => {
+      if (action.key === 'cancel') {
+        await costing.absorbCurrentCosts(tx, companyId, userIdOf(req), updated.productionOrderId);
+        await costing.trueUpReceivedGoods(tx, companyId, userIdOf(req), updated.productionOrderId);
+      } else {
+        await costing.absorbCurrentCosts(tx, companyId, userIdOf(req), updated.productionOrderId);
+        await costing.trueUpReceivedGoods(tx, companyId, userIdOf(req), updated.productionOrderId);
+      }
+    });
+  }
   const [decorated] = await decorate(def, [updated], companyId);
   return decorated;
 }
@@ -1788,6 +1992,9 @@ async function runButton(resource, id, key, req, body = {}) {
           secondaryItems: costed.secondaryItems,
           rawMaterialCost: costed.rawMaterialCost,
           operatingCost: costed.operatingCost,
+          labourCost: costed.labourCost,
+          machineCost: costed.machineCost,
+          overheadCost: costed.overheadCost,
           secondaryItemsCost: costed.secondaryItemsCost,
           totalEstimatedCost: costed.totalEstimatedCost,
           costAllocationPer: costed.costAllocationPer,

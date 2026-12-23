@@ -65,6 +65,14 @@ const addStock = async (req, res) => {
       idempotencyKey,
     } = req.body;
 
+    console.log('[stock/in]', {
+      companyId,
+      productId,
+      quantity,
+      stockSourceReason,
+      stockType,
+    });
+
     if (!productId || quantity == null || quantity === '') {
       return res.status(400).json({
         success: false,

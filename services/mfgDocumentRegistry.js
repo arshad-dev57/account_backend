@@ -272,6 +272,10 @@ const registry = {
           { n: 'workstation', l: 'Workstation', t: 'link', o: 'workstation' },
           { n: 'timeInMins', l: 'Operation Time', t: 'float', r: true, d: 0 },
           { n: 'hourRate', l: 'Hour Rate', t: 'currency', d: 0, ro: true },
+          { n: 'labourHourRate', l: 'Labour Rate', t: 'currency', d: 0, ro: true },
+          { n: 'machineHourRate', l: 'Machine Rate', t: 'currency', d: 0, ro: true },
+          { n: 'labourRateSource', l: 'Labour Rate Source', t: 'data', ro: true },
+          { n: 'machineRateSource', l: 'Machine Rate Source', t: 'data', ro: true },
           { n: 'operatingCost', l: 'Operating Cost', t: 'currency', d: 0, ro: true }
         ]
       },
@@ -405,6 +409,25 @@ const registry = {
         when: [{ field: 'isPhantomBom', equals: false }]
       },
       { tab: 'Costing', n: 'rawMaterialCost', l: 'Raw Material Cost', t: 'currency', d: 0, ro: true },
+      { tab: 'Costing', n: 'labourCost', l: 'Planned Labour Cost', t: 'currency', d: 0, ro: true },
+      { tab: 'Costing', n: 'machineCost', l: 'Planned Machine Cost', t: 'currency', d: 0, ro: true },
+      {
+        tab: 'Costing',
+        n: 'plannedOverheadAmount',
+        l: 'Manual Factory Overhead',
+        t: 'currency',
+        d: 0,
+        hint: 'Leave 0 to use Manufacturing Settings overhead. Enter an amount to add factory overhead on this BOM.'
+      },
+      { tab: 'Costing', n: 'overheadCost', l: 'Planned Factory Overhead', t: 'currency', d: 0, ro: true },
+      {
+        tab: 'Costing',
+        n: 'plannedCostNote',
+        l: 'Costing Note',
+        t: 'data',
+        ro: true,
+        d: 'BOM planned cost is an estimate. It is not actual stock consumption or finished-goods valuation. Labour uses Workstation / Workstation Type / Settings rates. Factory overhead uses the BOM amount when entered, otherwise Manufacturing Settings.'
+      },
       {
         tab: 'Costing',
         n: 'secondaryItemsCost',
@@ -604,7 +627,8 @@ const registry = {
       { n: 'status', l: 'Status', t: 'select', o: ['Active', 'Inactive', 'Maintenance', 'Off'], d: 'Active' },
       { n: 'capacity', l: 'Production Capacity', t: 'float', d: 0 },
       { n: 'efficiency', l: 'Efficiency %', t: 'float', d: 100 },
-      { s: 'Working Hours', n: 'costPerHour', l: 'Hour Rate', t: 'currency', d: 0 },
+      { s: 'Working Hours', n: 'costPerHour', l: 'Machine Hour Rate', t: 'currency', d: 0, hint: 'Hourly machine / workstation operating cost used for planned machine cost.' },
+      { n: 'labourHourRate', l: 'Labour Hour Rate', t: 'currency', d: 0, hint: 'Hourly labour cost for this workstation. Used when Workstation Type labour rate is empty.' },
       { n: 'description', l: 'Description', t: 'longText' },
       { n: 'notes', l: 'Notes', t: 'longText' }
     ]
@@ -1138,8 +1162,25 @@ const registry = {
           { n: 'toTime', l: 'To Time', t: 'datetime' },
           { n: 'timeInMins', l: 'Time In Mins', t: 'float', d: 0 },
           { n: 'completedQty', l: 'Completed Qty', t: 'float', d: 0 },
-          { n: 'operation', l: 'Sub Operation', t: 'data' }
+          { n: 'operation', l: 'Sub Operation', t: 'data' },
+          { n: 'kind', l: 'Time Type', t: 'select', o: ['run', 'setup', 'idle', 'overtime'], d: 'run' }
         ]
+      },
+      {
+        tab: 'Time logs',
+        s: 'Actual Operation Cost',
+        n: 'labourCost',
+        l: 'Labour Cost',
+        t: 'currency',
+        d: 0,
+        ro: true
+      },
+      { tab: 'Time logs', n: 'machineCost', l: 'Machine Cost', t: 'currency', d: 0, ro: true },
+      {
+        tab: 'Time logs',
+        n: 'costCorrectionReason',
+        l: 'Cost Correction Reason',
+        t: 'data'
       },
 
       // ── Sub Operations ──────────────────────────────────────────────
@@ -1620,6 +1661,23 @@ const registry = {
         l: 'Add Corrective Operation Cost in Finished Good Valuation',
         t: 'bool',
         d: false
+      },
+      {
+        s: 'Production Costing',
+        n: 'overheadBasis',
+        l: 'Factory Overhead Basis',
+        t: 'select',
+        o: ['none', 'labour_cost_percent', 'labour_hours', 'machine_cost_percent'],
+        d: 'none'
+      },
+      { n: 'overheadRate', l: 'Factory Overhead Rate', t: 'float', d: 0 },
+      { n: 'defaultLabourHourRate', l: 'Default Labour Hour Rate', t: 'currency', d: 0 },
+      { n: 'monthlyLabourHours', l: 'Monthly Labour Hours For Salary Rate', t: 'float', d: 208 },
+      {
+        n: 'machineRateIncludesUtilities',
+        l: 'Machine Rate Already Includes Electricity / Depreciation',
+        t: 'bool',
+        d: true
       }
     ]
   },

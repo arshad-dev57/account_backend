@@ -831,6 +831,28 @@ function orderCostBreakdown(order) {
 }
 
 async function productionReceiptCost(tx, companyId, order, quantity, allocationQuantity) {
+  try {
+    if (order?.id && tx.manufacturingProductionOrder) {
+      const costing = require('../services/mfgCostingService');
+      const preview = await costing.receiptPreview(tx, companyId, order.id, quantity);
+      if (preview.snapshot.incomplete && preview.snapshot.warnings.some((warning) => /rate is missing/i.test(warning))) {
+        const error = new Error(preview.snapshot.warnings.join(' '));
+        error.status = 400;
+        throw error;
+      }
+      if (preview.allocation.unitCost > 0 || preview.snapshot.actualCost > 0) {
+        return {
+          unitCost: preview.allocation.unitCost,
+          costBasis: preview.allocation.rule,
+          receiptCost: preview.allocation.amount,
+          warnings: preview.snapshot.warnings
+        };
+      }
+    }
+  } catch (error) {
+    if (error.status === 400) throw error;
+  }
+
   const reference = order.orderNumber || order.id;
   const issues = await tx.stockMovement.findMany({
     where: {
