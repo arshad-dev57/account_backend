@@ -80,6 +80,7 @@ const FLOAT_FIELDS = [
   'reservedStock', 'availableStock', 'conversionFactor',
   'purchaseConversionFactor', 'salesConversionFactor',
   'averageCost', 'lastPurchasePrice', 'standardCost', 'retailPrice', 'wholesalePrice',
+  'mrp', 'discountValue', 'minWholesaleQty', 'discountOnMrpSp', 'discountOnMrpWp',
 ];
 
 const BOOLEAN_FIELDS = [

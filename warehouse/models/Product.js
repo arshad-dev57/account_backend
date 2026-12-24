@@ -290,6 +290,14 @@ class ProductModel {
       reorderPoint,
       supplierSku,
       landingCost,
+      retailPrice,
+      wholesalePrice,
+      mrp,
+      discountType,
+      discountValue,
+      minWholesaleQty,
+      discountOnMrpSp,
+      discountOnMrpWp,
       mainImage,
       images,
       barcodeImage,
@@ -383,6 +391,14 @@ class ProductModel {
       reorderPoint: parseInt(reorderPoint) >= 0 ? parseInt(reorderPoint) : 0,
       supplierSku: supplierSku || null,
       landingCost: landingCost ? parseFloat(landingCost) : 0,
+      retailPrice: retailPrice != null && retailPrice !== '' ? parseFloat(retailPrice) || 0 : 0,
+      wholesalePrice: wholesalePrice != null && wholesalePrice !== '' ? parseFloat(wholesalePrice) || 0 : 0,
+      mrp: mrp != null && mrp !== '' ? parseFloat(mrp) || 0 : 0,
+      discountType: discountType ? String(discountType) : 'Percentage',
+      discountValue: discountValue != null && discountValue !== '' ? parseFloat(discountValue) || 0 : 0,
+      minWholesaleQty: minWholesaleQty != null && minWholesaleQty !== '' ? parseFloat(minWholesaleQty) || 0 : 0,
+      discountOnMrpSp: discountOnMrpSp != null && discountOnMrpSp !== '' ? parseFloat(discountOnMrpSp) || 0 : 0,
+      discountOnMrpWp: discountOnMrpWp != null && discountOnMrpWp !== '' ? parseFloat(discountOnMrpWp) || 0 : 0,
       mainImage: mainImage || (Array.isArray(images) && images.length ? images[0] : null),
       images: Array.isArray(images) ? images : [],
       totalValue,
@@ -573,6 +589,14 @@ class ProductModel {
       reorderPoint: data.reorderPoint !== undefined ? (asInt(data.reorderPoint) ?? 0) : undefined,
       supplierSku: data.supplierSku !== undefined ? data.supplierSku : undefined,
       landingCost: asFloat(data.landingCost),
+      retailPrice: asFloat(data.retailPrice),
+      wholesalePrice: asFloat(data.wholesalePrice),
+      mrp: asFloat(data.mrp),
+      discountType: data.discountType !== undefined ? String(data.discountType || 'Percentage') : undefined,
+      discountValue: asFloat(data.discountValue),
+      minWholesaleQty: asFloat(data.minWholesaleQty),
+      discountOnMrpSp: asFloat(data.discountOnMrpSp),
+      discountOnMrpWp: asFloat(data.discountOnMrpWp),
       mainImage: data.mainImage !== undefined ? data.mainImage : undefined,
       images: data.images !== undefined ? data.images : undefined,
       barcodeImage: data.barcodeImage !== undefined ? data.barcodeImage : undefined,
@@ -736,7 +760,15 @@ class ProductModel {
     } else if (type === 'subtract') {
       newStock = product.currentStock - qty;
       if (newStock < 0) {
-        throw new Error('Insufficient stock');
+        const settings = product.companyId
+          ? await prisma.companyInventorySetting.findUnique({
+              where: { companyId: product.companyId },
+              select: { allowNegativeStock: true },
+            })
+          : null;
+        if (!settings?.allowNegativeStock) {
+          throw new Error('Insufficient stock');
+        }
       }
     } else if (type === 'set') {
       newStock = qty;

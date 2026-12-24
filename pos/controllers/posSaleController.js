@@ -2,6 +2,16 @@
 // NO fiscal year dependency — POS works independently
 const POSSaleModel = require('../models/POSSale');
 const prisma = require('../../prisma/client');
+const { getOrCreateInventorySettings } = require('../../warehouse/services/inventorySettingsService');
+
+async function companyAllowsNegativeStock(companyId) {
+  try {
+    const settings = await getOrCreateInventorySettings(companyId);
+    return Boolean(settings?.allowNegativeStock);
+  } catch {
+    return false;
+  }
+}
 
 // ─── Helper: get active shift (required for any sale) ──────────────────────
 async function requireActiveShift(userId, companyId) {
@@ -404,6 +414,7 @@ const searchProducts = async (req, res) => {
 
     let locationStockMap = null;
     let productIdFilter = null;
+    const allowNegativeStock = await companyAllowsNegativeStock(companyId);
 
     if (resolvedLocationId) {
       const loc = await prisma.location.findFirst({
@@ -420,11 +431,15 @@ const searchProducts = async (req, res) => {
         where: {
           companyId,
           locationId: resolvedLocationId,
-          OR: [
-            { currentStock: { gt: 0 } },
-            { product: { isActive: true, trackInventory: false } },
-            { product: { isActive: true, itemType: 'MENU_ITEM' } },
-          ],
+          ...(allowNegativeStock
+            ? {}
+            : {
+                OR: [
+                  { currentStock: { gt: 0 } },
+                  { product: { isActive: true, trackInventory: false } },
+                  { product: { isActive: true, itemType: 'MENU_ITEM' } },
+                ],
+              }),
         },
         select: {
           productId: true,
@@ -434,8 +449,8 @@ const searchProducts = async (req, res) => {
         },
       });
       locationStockMap = new Map(stocks.map((s) => [s.productId, s]));
-      productIdFilter = stocks.map((s) => s.productId);
-      if (!productIdFilter.length) {
+      productIdFilter = allowNegativeStock ? null : stocks.map((s) => s.productId);
+      if (!allowNegativeStock && !productIdFilter.length) {
         return res.json({
           success: true,
           data: [],
@@ -448,11 +463,11 @@ const searchProducts = async (req, res) => {
     }
 
     const includeZeroStock =
-      String(req.query.includeZeroStock || req.query.includeZeroStock || '') === 'true';
+      String(req.query.includeZeroStock || '') === 'true' || allowNegativeStock;
     const filter = {
       companyId,
       isActive: true,
-      ...(resolvedLocationId
+      ...(resolvedLocationId && productIdFilter
         ? { id: { in: productIdFilter } }
         : includeZeroStock
           ? {}
@@ -550,7 +565,7 @@ const searchProducts = async (req, res) => {
         const qty = s?.currentStock ?? 0;
         const reserved = s?.reservedStock ?? 0;
         const available =
-          s?.availableStock ?? Math.max(0, qty - reserved);
+          s?.availableStock ?? (qty < 0 ? qty - reserved : Math.max(0, qty - reserved));
         row = {
           ...row,
           companyStock: p.currentStock,
@@ -561,7 +576,12 @@ const searchProducts = async (req, res) => {
           stockBreakdown: packageBreakdown(available, units),
         };
       }
-      if (!resolvedLocationId || (row.availableStock ?? row.currentStock) > 0 || p.trackInventory === false) {
+      if (
+        !resolvedLocationId ||
+        allowNegativeStock ||
+        (row.availableStock ?? row.currentStock) > 0 ||
+        p.trackInventory === false
+      ) {
         data.push(row);
       }
     }
@@ -674,8 +694,11 @@ const getProductByBarcode = async (req, res) => {
       const qty = stock?.currentStock ?? 0;
       const available =
         stock?.availableStock ??
-        Math.max(0, qty - (stock?.reservedStock || 0));
-      if (available <= 0 && product.trackInventory !== false) {
+        (qty < 0
+          ? qty - (stock?.reservedStock || 0)
+          : Math.max(0, qty - (stock?.reservedStock || 0)));
+      const allowNegativeStock = await companyAllowsNegativeStock(companyId);
+      if (available <= 0 && product.trackInventory !== false && !allowNegativeStock) {
         return res.status(404).json({
           success: false,
           message: `Product found but no available stock at this warehouse`,

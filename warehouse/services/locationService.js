@@ -5,6 +5,27 @@
 
 const prisma = require('../../prisma/client');
 
+async function resolveAllowNegative(tx, companyId, allowNegative) {
+  if (allowNegative) return true;
+  if (!companyId) return false;
+  try {
+    const row = await tx.companyInventorySetting.findUnique({
+      where: { companyId },
+      select: { allowNegativeStock: true },
+    });
+    return Boolean(row?.allowNegativeStock);
+  } catch {
+    return false;
+  }
+}
+
+function availableFromStock(current, reserved) {
+  const qty = Number(current) || 0;
+  const held = Number(reserved) || 0;
+  if (qty < 0) return qty - held;
+  return Math.max(0, qty - held);
+}
+
 async function ensureDefaultLocation(txOrPrisma, companyId, userId) {
   const db = txOrPrisma || prisma;
   const existing = await db.location.findFirst({
@@ -158,7 +179,7 @@ async function absorbUnallocatedStock(tx, { productId, locationId }) {
     data: {
       currentStock: newCurrent,
       reservedStock: newReserved,
-      availableStock: Math.max(0, newCurrent - newReserved),
+      availableStock: availableFromStock(newCurrent, newReserved),
     },
   });
   return unallocated;
@@ -171,7 +192,7 @@ async function syncProductTotalStock(tx, productId) {
   });
   const current = agg._sum.currentStock || 0;
   const reserved = agg._sum.reservedStock || 0;
-  const available = Math.max(0, current - reserved);
+  const available = availableFromStock(current, reserved);
 
   const product = await tx.product.findUnique({
     where: { id: productId },
@@ -207,7 +228,7 @@ async function getLocationAvailability(tx, { productId, locationId }) {
     return {
       current,
       reserved,
-      available: Math.max(0, current - reserved),
+      available: availableFromStock(current, reserved),
     };
   }
 
@@ -219,7 +240,7 @@ async function getLocationAvailability(tx, { productId, locationId }) {
   return {
     current,
     reserved,
-    available: Math.max(0, current - reserved),
+    available: availableFromStock(current, reserved),
   };
 }
 
@@ -239,6 +260,7 @@ async function adjustUnscopedStock(
     allowNegative = false,
   }
 ) {
+  allowNegative = await resolveAllowNegative(tx, companyId, allowNegative);
   const qtyDelta = Number(delta) || 0;
   const product = await tx.product.findFirst({
     where: { id: productId, companyId },
@@ -264,7 +286,7 @@ async function adjustUnscopedStock(
     const available =
       product.availableStock != null
         ? product.availableStock
-        : Math.max(0, previousCompanyStock - (product.reservedStock || 0));
+        : availableFromStock(previousCompanyStock, product.reservedStock || 0);
 
     if (checkAvailable && need > available && !allowNegative) {
       const err = new Error(
@@ -288,14 +310,20 @@ async function adjustUnscopedStock(
         where: { id: row.id },
         data: {
           currentStock: newLoc,
-          availableStock: Math.max(0, newLoc - (row.reservedStock || 0)),
+          availableStock: availableFromStock(newLoc, row.reservedStock || 0),
         },
       });
       remaining -= take;
     }
 
     if (remaining > 0) {
-      if (!rows.length) {
+      const anyLocationRows = rows.length
+        ? rows
+        : await tx.productStock.findMany({
+            where: { productId },
+            orderBy: { currentStock: 'asc' },
+          });
+      if (!anyLocationRows.length) {
         // No location stock rows — adjust product-level only
         let newStock = previousCompanyStock - remaining;
         if (newStock < 0) {
@@ -306,13 +334,12 @@ async function adjustUnscopedStock(
             err.statusCode = 400;
             throw err;
           }
-          newStock = 0;
         }
         const updated = await tx.product.update({
           where: { id: productId },
           data: {
             currentStock: newStock,
-            availableStock: Math.max(0, newStock - (product.reservedStock || 0)),
+            availableStock: availableFromStock(newStock, product.reservedStock || 0),
           },
         });
         return {
@@ -327,6 +354,23 @@ async function adjustUnscopedStock(
         );
         err.statusCode = 400;
         throw err;
+      }
+      const target =
+        anyLocationRows[0] ||
+        (await tx.productStock.findFirst({
+          where: { productId },
+          orderBy: { currentStock: 'asc' },
+        }));
+      if (target) {
+        const fresh = await tx.productStock.findUnique({ where: { id: target.id } });
+        const newLoc = (fresh?.currentStock || 0) - remaining;
+        await tx.productStock.update({
+          where: { id: target.id },
+          data: {
+            currentStock: newLoc,
+            availableStock: availableFromStock(newLoc, fresh?.reservedStock || 0),
+          },
+        });
       }
     }
 
@@ -366,7 +410,7 @@ async function adjustUnscopedStock(
       where: { id: productId },
       data: {
         currentStock: newStock,
-        availableStock: Math.max(0, newStock - (product.reservedStock || 0)),
+        availableStock: availableFromStock(newStock, product.reservedStock || 0),
       },
     });
     return {
@@ -398,6 +442,7 @@ async function adjustLocationStock(
     fifoAuthorized = false,
   }
 ) {
+  allowNegative = await resolveAllowNegative(tx, companyId, allowNegative);
   if (!fifoAuthorized && companyId && tx.inventoryFifoCutover &&
       await tx.inventoryFifoCutover.findUnique({ where: { companyId }, select: { companyId: true } })) {
     throw Object.assign(new Error('Use the shared FIFO posting flow for this stock operation.'), {
@@ -430,7 +475,7 @@ async function adjustLocationStock(
   const previousLocationStock = stock.currentStock;
   const label = productName ? ` for ${productName}` : '';
 
-  if (checkAvailable && qtyDelta < 0 && qtyReserved >= 0) {
+  if (checkAvailable && qtyDelta < 0 && qtyReserved >= 0 && !allowNegative) {
     const available = previousLocationStock - (stock.reservedStock || 0);
     if (Math.abs(qtyDelta) > available) {
       const err = new Error(
@@ -441,31 +486,25 @@ async function adjustLocationStock(
     }
   }
 
-  // For offline-synced sales (allowNegative), clamp to 0 instead of throwing.
-  // This preserves the journal-entry / accounting trail even when server stock
-  // was already depleted by another channel between the offline sale and sync.
+  // When company settings allow negative stock, keep the negative on-hand qty.
   let newLocationStock = previousLocationStock + qtyDelta;
-  if (newLocationStock < 0) {
-    if (allowNegative) {
-      newLocationStock = 0;
-    } else {
-      const others = await tx.productStock.findMany({
-        where: { productId, currentStock: { gt: 0 }, locationId: { not: locationId } },
-        include: { location: { select: { name: true } } },
-      });
-      const hint = others.length
-        ? ` Stock is at: ${others.map((o) => `${o.location?.name || 'location'} (${o.currentStock})`).join(', ')}.`
-        : '';
-      const err = new Error(
-        `Insufficient stock${label} at this location. On hand: ${previousLocationStock}, Required: ${Math.abs(qtyDelta)}.${hint}`
-      );
-      err.statusCode = 400;
-      throw err;
-    }
+  if (newLocationStock < 0 && !allowNegative) {
+    const others = await tx.productStock.findMany({
+      where: { productId, currentStock: { gt: 0 }, locationId: { not: locationId } },
+      include: { location: { select: { name: true } } },
+    });
+    const hint = others.length
+      ? ` Stock is at: ${others.map((o) => `${o.location?.name || 'location'} (${o.currentStock})`).join(', ')}.`
+      : '';
+    const err = new Error(
+      `Insufficient stock${label} at this location. On hand: ${previousLocationStock}, Required: ${Math.abs(qtyDelta)}.${hint}`
+    );
+    err.statusCode = 400;
+    throw err;
   }
 
   const newReserved = Math.max(0, (stock.reservedStock || 0) + qtyReserved);
-  const newAvailable = Math.max(0, newLocationStock - newReserved);
+  const newAvailable = availableFromStock(newLocationStock, newReserved);
 
   // Concurrency-safe stock write: reject if another txn changed on-hand since read
   // (prevents oversell under concurrent POS checkouts).
@@ -532,7 +571,7 @@ async function reserveLocationStock(tx, { companyId, productId, locationId, qty 
     where: { id: stock.id },
     data: {
       reservedStock: newReserved,
-      availableStock: Math.max(0, stock.currentStock - newReserved),
+      availableStock: availableFromStock(stock.currentStock, newReserved),
     },
   });
   return syncProductTotalStock(tx, productId);
@@ -552,7 +591,7 @@ async function releaseLocationReservation(
     where: { id: stock.id },
     data: {
       reservedStock: newReserved,
-      availableStock: Math.max(0, stock.currentStock - newReserved),
+      availableStock: availableFromStock(stock.currentStock, newReserved),
     },
   });
   return syncProductTotalStock(tx, productId);

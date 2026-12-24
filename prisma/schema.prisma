@@ -2688,6 +2688,13 @@ model Product {
   totalValue        Float     @default(0) @map("total_value")
   retailPrice       Float     @default(0) @map("retail_price")
   wholesalePrice    Float     @default(0) @map("wholesale_price")
+  mrp               Float     @default(0)
+  /// Percentage | Amount
+  discountType      String    @default("Percentage") @map("discount_type")
+  discountValue     Float     @default(0) @map("discount_value")
+  minWholesaleQty   Float     @default(0) @map("min_wholesale_qty")
+  discountOnMrpSp   Float     @default(0) @map("discount_on_mrp_sp")
+  discountOnMrpWp   Float     @default(0) @map("discount_on_mrp_wp")
 
   currentStock     Float  @default(0) @map("current_stock")
   minimumStock     Float  @default(5) @map("minimum_stock")
