@@ -89,6 +89,7 @@ async function checkCloudOnline() {
 function normalizeCategory(rec) {
   const parentSyncId = str(rec.parentSyncId || rec.parentId, '').trim();
   return {
+    id: str(rec.id || rec._id, '').trim(),
     syncId: str(rec.syncId, '').trim(),
     name: str(rec.name).trim(),
     description: str(rec.description, ''),
@@ -104,10 +105,19 @@ function normalizeCategory(rec) {
 async function upsertCategories({ companyId, userId, records, takenSlugs, takenCodes, bySync }) {
   const syncIds = records.map((r) => r.syncId);
   const existing = await prisma.category.findMany({
-    where: { syncId: { in: syncIds } },
+    where: { syncId: { in: syncIds.filter(Boolean) } },
     select: { id: true, syncId: true, parentId: true, level: true, path: true, slug: true, code: true },
   });
-  const existingBySync = new Map(existing.map((e) => [e.syncId, e]));
+  const existingBySync = new Map(existing.filter((e) => e.syncId).map((e) => [e.syncId, e]));
+  const categoryIds = records.map((r) => str(r.id || r._id, '').trim()).filter(Boolean);
+  const existingById = new Map();
+  if (categoryIds.length) {
+    const byId = await prisma.category.findMany({
+      where: { companyId, id: { in: categoryIds } },
+      select: { id: true, syncId: true, parentId: true, level: true, path: true, slug: true, code: true },
+    });
+    for (const row of byId) existingById.set(row.id, row);
+  }
 
   const pushed = [];
   const failed = [];
@@ -119,7 +129,9 @@ async function upsertCategories({ companyId, userId, records, takenSlugs, takenC
       failed.push({ syncId, action: 'failed', error: 'syncId and name are required' });
       continue;
     }
-    const prev = existingBySync.get(syncId);
+    let prev = existingBySync.get(syncId);
+    if (prev && rec.id && prev.id !== rec.id) prev = null;
+    if (!prev && rec.id) prev = existingById.get(rec.id) || null;
     const parent = bySync.get(rec.parentSyncId);
     const parentId = parent ? parent.id : null;
     const parentName = parent ? parent.name : '';
@@ -131,6 +143,7 @@ async function upsertCategories({ companyId, userId, records, takenSlugs, takenC
         const data = {
           isActive: rec.isActive,
           isDeleted: rec.isDeleted,
+          syncId,
           syncStatus: SYNC_STATUS.SYNCED,
           lastSyncedAt: new Date(),
         };
@@ -277,6 +290,7 @@ function normalizeProduct(rec) {
   const categorySyncId = str(rec.categorySyncId || rec.categoryId, '').trim();
   const subcategorySyncId = str(rec.subcategorySyncId || rec.subCategoryId, '').trim();
   return {
+    id: str(rec.id || rec._id, '').trim(),
     syncId: str(rec.syncId, '').trim(),
     name: str(rec.name).trim(),
     sku: str(rec.sku, ''),
@@ -414,8 +428,8 @@ async function resolveSku({ companyId, name, rec }) {
  * the default (first) location's row when that row is newly created.
  * Existing rows are never overwritten. Safe to run repeatedly.
  */
-async function ensureProductStockRows({ companyId, productId, currentStock }) {
-  const locations = await prisma.location.findMany({
+async function ensureProductStockRows({ companyId, productId, currentStock, locations: cachedLocations }) {
+  const locations = cachedLocations || await prisma.location.findMany({
     where: { companyId, isDeleted: false, isActive: true },
     select: { id: true, isDefault: true },
     orderBy: [{ isDefault: 'desc' }, { createdAt: 'asc' }],
@@ -441,12 +455,40 @@ async function ensureProductStockRows({ companyId, productId, currentStock }) {
 }
 
 async function upsertProducts({ companyId, userId, records, bySync }) {
-  const syncIds = records.map((r) => r.syncId);
-  const existing = await prisma.product.findMany({
-    where: { syncId: { in: syncIds } },
-    select: { id: true, syncId: true, categoryId: true, subCategoryId: true },
+  const syncIds = [...new Set(records.map((r) => r.syncId).filter(Boolean))];
+  const existing = syncIds.length
+    ? await prisma.product.findMany({
+        where: { companyId, syncId: { in: syncIds } },
+        select: { id: true, syncId: true, sku: true, categoryId: true, subCategoryId: true },
+      })
+    : [];
+  const existingBySync = new Map(existing.filter((e) => e.syncId).map((e) => [e.syncId, e]));
+
+  const productIds = [...new Set(records.map((r) => str(r.id || r._id, '').trim()).filter(Boolean))];
+  const existingById = new Map();
+  if (productIds.length) {
+    const byId = await prisma.product.findMany({
+      where: { companyId, id: { in: productIds } },
+      select: { id: true, syncId: true, sku: true, categoryId: true, subCategoryId: true },
+    });
+    for (const row of byId) existingById.set(row.id, row);
+  }
+
+  const skus = [...new Set(records.map((r) => str(r.sku, '').trim()).filter(Boolean))];
+  const existingBySku = new Map();
+  if (skus.length) {
+    const bySku = await prisma.product.findMany({
+      where: { companyId, sku: { in: skus } },
+      select: { id: true, syncId: true, sku: true, categoryId: true, subCategoryId: true },
+    });
+    for (const row of bySku) existingBySku.set(row.sku, row);
+  }
+
+  const locations = await prisma.location.findMany({
+    where: { companyId, isDeleted: false, isActive: true },
+    select: { id: true, isDefault: true },
+    orderBy: [{ isDefault: 'desc' }, { createdAt: 'asc' }],
   });
-  const existingBySync = new Map(existing.map((e) => [e.syncId, e]));
 
   const pushed = [];
   const failed = [];
@@ -469,7 +511,10 @@ async function upsertProducts({ companyId, userId, records, bySync }) {
       refs.subCategoryId && refs.categoryId ? { id: refs.subCategoryId, parentId: refs.categoryId } : null;
 
     try {
-      const prev = existingBySync.get(syncId);
+      let prev = existingBySync.get(syncId);
+      if (prev && rec.id && prev.id !== rec.id) prev = null;
+      if (!prev && rec.id) prev = existingById.get(rec.id) || null;
+      if (!prev && rec.sku) prev = existingBySku.get(rec.sku) || null;
       if (prev) {
         const data = {
           isActive: rec.isActive,
@@ -478,11 +523,15 @@ async function upsertProducts({ companyId, userId, records, bySync }) {
           taxRate: rec.taxRate,
           taxType: rec.taxType,
           currentStock: rec.currentStock,
+          syncId,
           syncStatus: SYNC_STATUS.SYNCED,
           lastSyncedAt: new Date(),
         };
         if (rec.name) data.name = rec.name;
-        if (rec.sku) data.sku = rec.sku;
+        if (rec.sku) {
+          const skuOwner = existingBySku.get(rec.sku);
+          if (!skuOwner || skuOwner.id === prev.id) data.sku = rec.sku;
+        }
         if (rec.barcodeNumber) {
           const bc = await safeBarcodeNumber(rec.barcodeNumber, syncId);
           if (bc) data.barcodeNumber = bc;
@@ -504,10 +553,13 @@ async function upsertProducts({ companyId, userId, records, bySync }) {
         if (refs.subcategoryName) data.subCategoryName = refs.subcategoryName;
 
         const updated = await prisma.product.update({ where: { id: prev.id }, data });
+        existingBySync.set(syncId, { id: updated.id, syncId, sku: updated.sku });
+        existingById.set(updated.id, { id: updated.id, syncId, sku: updated.sku });
+        if (updated.sku) existingBySku.set(updated.sku, { id: updated.id, syncId, sku: updated.sku });
         // Ensure stock rows exist (no-op when already present) so the product
         // stays visible in every location's live catalog (getProducts joins
         // through ProductStock).
-        await ensureProductStockRows({ companyId, productId: updated.id, currentStock: 0 });
+        await ensureProductStockRows({ companyId, productId: updated.id, currentStock: 0, locations });
         await record({
           companyId,
           type: ENTITY.PRODUCT,
@@ -556,9 +608,11 @@ async function upsertProducts({ companyId, userId, records, bySync }) {
         // Give the product ProductStock rows for every company location so it
         // appears in the location-scoped live catalog APIs. Without this the
         // desktop client's keepOnlyProductIds treats it as deleted locally.
-        await ensureProductStockRows({ companyId, productId: created.id, currentStock: rec.currentStock });
+        await ensureProductStockRows({ companyId, productId: created.id, currentStock: rec.currentStock, locations });
         bySync.set(syncId, { id: created.id, name: created.name, categoryId: created.categoryId });
-        existingBySync.set(syncId, { id: created.id, syncId });
+        existingBySync.set(syncId, { id: created.id, syncId, sku: created.sku });
+        existingById.set(created.id, { id: created.id, syncId, sku: created.sku });
+        if (created.sku) existingBySku.set(created.sku, { id: created.id, syncId, sku: created.sku });
         await record({
           companyId,
           type: ENTITY.PRODUCT,
