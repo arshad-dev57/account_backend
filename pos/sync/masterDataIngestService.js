@@ -164,6 +164,7 @@ async function upsertCategories({ companyId, userId, records, takenSlugs, takenC
             data.parentId = prev.parentId || null;
           }
         }
+        await claimSyncId({ model: 'category', companyId, syncId, ownerId: prev.id });
         const updated = await prisma.category.update({ where: { id: prev.id }, data });
         bySync.set(syncId, {
           id: updated.id,
@@ -193,6 +194,7 @@ async function upsertCategories({ companyId, userId, records, takenSlugs, takenC
         let created = null;
         let merged = false;
         try {
+          await claimSyncId({ model: 'category', companyId, syncId, ownerId: rec.id || '__new__' });
           created = await prisma.category.create({
             data: {
               name: rec.name,
@@ -228,6 +230,7 @@ async function upsertCategories({ companyId, userId, records, takenSlugs, takenC
             (await prisma.category.findFirst({ where: { companyId, slug } })) ||
             (await prisma.category.findFirst({ where: { companyId, code } }));
           if (!dup) throw err;
+          await claimSyncId({ model: 'category', companyId, syncId, ownerId: dup.id });
           created = await prisma.category.update({
             where: { id: dup.id },
             data: {
@@ -400,6 +403,25 @@ async function safeBarcodeNumber(barcodeNumber, syncId) {
   return clash && clash.syncId !== syncId ? null : barcodeNumber;
 }
 
+/**
+ * `sync_id` is globally unique. After the old shared-UUID bug, a leftover
+ * cloud row can still own the incoming syncId while we update the real
+ * product matched by id/SKU. Clear that leftover owner so the stamp can land.
+ */
+async function claimSyncId({ model, companyId, syncId, ownerId }) {
+  if (!syncId || !ownerId) return;
+  const clash = await prisma[model].findFirst({
+    where: { syncId, NOT: { id: ownerId } },
+    select: { id: true, companyId: true },
+  });
+  if (!clash) return;
+  if (clash.companyId && companyId && clash.companyId !== companyId) return;
+  await prisma[model].update({
+    where: { id: clash.id },
+    data: { syncId: null },
+  });
+}
+
 async function resolveSku({ companyId, name, rec }) {
   if (rec.sku) {
     const clash = await prisma.product.findFirst({ where: { sku: rec.sku, companyId }, select: { syncId: true } });
@@ -552,6 +574,7 @@ async function upsertProducts({ companyId, userId, records, bySync }) {
         if (refs.categoryName) data.categoryName = refs.categoryName;
         if (refs.subcategoryName) data.subCategoryName = refs.subcategoryName;
 
+        await claimSyncId({ model: 'product', companyId, syncId, ownerId: prev.id });
         const updated = await prisma.product.update({ where: { id: prev.id }, data });
         existingBySync.set(syncId, { id: updated.id, syncId, sku: updated.sku });
         existingById.set(updated.id, { id: updated.id, syncId, sku: updated.sku });
@@ -571,6 +594,7 @@ async function upsertProducts({ companyId, userId, records, bySync }) {
       } else {
         const sku = await resolveSku({ companyId, name: rec.name, rec });
         const barcodeNumber = await safeBarcodeNumber(rec.barcodeNumber, syncId);
+        await claimSyncId({ model: 'product', companyId, syncId, ownerId: rec.id || '__new__' });
         const created = await prisma.product.create({
           data: {
             name: rec.name,
