@@ -38,9 +38,11 @@ const completeSale = async (req, res) => {
 
     const shift = await requireActiveShift(userId, companyId);
 
-    const { sale, journalEntry } = await POSSaleModel.completeSale({
+    const { sale, journalEntry, duplicate } = await POSSaleModel.completeSale({
       id, shiftId: shift.id, terminalId, customerId, customerName, customerEmail, customerPhone,
       items, payments,
+      additionalCharges: req.body.additionalCharges,
+      invoiceDetails: req.body.invoiceDetails,
       discountTotal: discountTotal || 0,
       taxTotal:      taxTotal      || 0,
       notes,
@@ -56,6 +58,8 @@ const completeSale = async (req, res) => {
     });
 
     res.status(201).json({ success: true, message: 'Sale completed successfully', data: { sale, journalEntry } });
+
+    if (duplicate) return;
 
     // Record GST ledger after the sale is committed so a slow tax write
     // cannot time out the POS request and trigger a second sale / stock hit.
@@ -865,6 +869,21 @@ const convertToInvoice = async (req, res) => {
   }
 };
 
+const updateSale = async (req, res) => {
+  // Revising a posted sale reverses its journal, so use the void permission.
+  if (!['manager', 'admin', 'owner', 'superadmin'].includes(String(req.user.role || '').toLowerCase())) {
+    return res.status(403).json({ success: false, message: 'Only managers or admins can revise posted sales' });
+  }
+  try {
+    const sale = await POSSaleModel.updateSale({
+      saleId: req.params.id, companyId: req.user.companyId, createdBy: req.user.id, input: req.body,
+    });
+    res.json({ success: true, data: sale, message: 'Sale updated' });
+  } catch (err) {
+    res.status(409).json({ success: false, message: err.code ? 'Could not revise sale. Refresh and try again.' : err.message });
+  }
+};
+
 // @desc  Void a completed POS sale
 // @route POST /api/pos/sales/:id/void
 const voidSale = async (req, res) => {
@@ -1021,7 +1040,7 @@ const getShiftReport = async (req, res) => {
 };
 
 module.exports = {
-  completeSale, syncSales, holdSale, getHeldSales, deleteHeldSale,
+  completeSale, updateSale, syncSales, holdSale, getHeldSales, deleteHeldSale,
   listSales, lookupSale, getSale, listReturns, processReturn, getDailyReport, searchProducts, getProductByBarcode, getAuditLogs,
   convertToInvoice, voidSale, verifyManager, getShiftReport
 };

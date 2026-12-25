@@ -85,9 +85,141 @@ function companyPublic(c) {
     subscriptionEndDate: c.subscriptionEndDate,
     manufacturingWorkflow: c.manufacturingWorkflow || 'STANDARD',
     isSandbox: Boolean(c.isSandbox),
+    posMode: c.posMode || 'retail',
     createdAt: c.createdAt,
   };
 }
+
+function canEditCompanyDetails(req, membership) {
+  const role = String(req.user?.role || '').toLowerCase().replace(/[\s-]+/g, '_');
+  if (['admin', 'owner', 'superadmin', 'super_admin', 'platform_admin', 'company_admin', 'manager'].includes(role)) {
+    return true;
+  }
+  if (membership?.isOwner === true) return true;
+  const membershipRole = String(membership?.role || '').toLowerCase();
+  return membershipRole === 'admin' || membershipRole === 'owner' || membershipRole === 'manager';
+}
+
+async function loadActiveCompanyContext(req) {
+  const companyId = requireSingleCompany(req);
+  const [company, membership] = await Promise.all([
+    prisma.company.findUnique({ where: { id: companyId } }),
+    prisma.companyMembership.findUnique({
+      where: { userId_companyId: { userId: req.user.id, companyId } },
+    }),
+  ]);
+  if (!company) {
+    const err = new Error('Company not found');
+    err.status = 404;
+    throw err;
+  }
+  return { companyId, company, membership };
+}
+
+// GET /api/companies/current — active company profile for POS / ERP
+exports.getCurrentCompany = async (req, res) => {
+  try {
+    const { company, membership } = await loadActiveCompanyContext(req);
+    res.json({
+      success: true,
+      data: {
+        ...companyPublic(company),
+        membershipRole: membership?.role || req.user.role || null,
+        isOwner: membership?.isOwner === true,
+        canEdit: canEditCompanyDetails(req, membership),
+      },
+    });
+  } catch (err) {
+    console.error('getCurrentCompany error:', err);
+    res.status(err.status || err.statusCode || 500).json({
+      success: false,
+      code: err.code,
+      message: err.message || 'Failed to load company',
+    });
+  }
+};
+
+// PATCH /api/companies/current — update active company details
+exports.updateCurrentCompany = async (req, res) => {
+  try {
+    const { companyId, membership } = await loadActiveCompanyContext(req);
+    if (!canEditCompanyDetails(req, membership)) {
+      return res.status(403).json({
+        success: false,
+        message: 'Only company admins and managers can update company details',
+      });
+    }
+
+    const body = req.body || {};
+    const data = {};
+
+    if (body.name !== undefined || body.organizationName !== undefined) {
+      const name = String(body.name ?? body.organizationName ?? '').trim();
+      if (!name) {
+        return res.status(400).json({ success: false, message: 'Company name is required' });
+      }
+      data.name = name;
+    }
+
+    if (body.email !== undefined) {
+      const email = String(body.email || '').trim().toLowerCase();
+      if (email) {
+        const taken = await prisma.company.findFirst({
+          where: { email, NOT: { id: companyId } },
+          select: { id: true },
+        });
+        if (taken) {
+          return res.status(400).json({ success: false, message: 'Company email already exists' });
+        }
+        data.email = email;
+      } else {
+        data.email = null;
+      }
+    }
+
+    if (body.phone !== undefined) data.phone = String(body.phone || '').trim() || null;
+    if (body.address !== undefined) data.address = String(body.address || '').trim() || null;
+    if (body.website !== undefined || body.websiteLink !== undefined) {
+      data.website = String(body.website ?? body.websiteLink ?? '').trim() || null;
+    }
+    if (body.taxRegistrationNumber !== undefined) {
+      data.taxRegistrationNumber = String(body.taxRegistrationNumber || '').trim() || null;
+    }
+    if (body.businessType !== undefined) {
+      data.businessType = String(body.businessType || '').trim() || null;
+    }
+    if (body.logo !== undefined) data.logo = String(body.logo || '').trim() || null;
+
+    if (Object.keys(data).length === 0) {
+      return res.status(400).json({ success: false, message: 'No company fields provided' });
+    }
+
+    const updated = await prisma.company.update({
+      where: { id: companyId },
+      data,
+    });
+
+    if (req.user?.id) invalidateAuthUser(req.user.id);
+
+    res.json({
+      success: true,
+      message: 'Company details updated successfully',
+      data: {
+        ...companyPublic(updated),
+        membershipRole: membership?.role || req.user.role || null,
+        isOwner: membership?.isOwner === true,
+        canEdit: true,
+      },
+    });
+  } catch (err) {
+    console.error('updateCurrentCompany error:', err);
+    res.status(err.status || err.statusCode || 500).json({
+      success: false,
+      code: err.code,
+      message: err.message || 'Failed to update company',
+    });
+  }
+};
 
 // GET /api/companies/check-slug?slug=acme — public availability
 exports.checkSlug = async (req, res) => {

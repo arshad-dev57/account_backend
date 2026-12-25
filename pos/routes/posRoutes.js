@@ -45,6 +45,7 @@ router.post ('/sales',            protect, saleCtrl.completeSale);
 router.get  ('/sales/held',       protect, saleCtrl.getHeldSales);
 router.post ('/sales/hold',       protect, saleCtrl.holdSale);
 router.post ('/sales/sync',       protect, saleCtrl.syncSales);
+router.put  ('/sales/:id',        protect, saleCtrl.updateSale);
 router.get  ('/sales/:id',        protect, saleCtrl.getSale);
 router.delete('/sales/held/:id',  protect, saleCtrl.deleteHeldSale);
 router.post ('/sales/:id/convert-to-invoice', protect, saleCtrl.convertToInvoice);
@@ -91,6 +92,9 @@ router.get('/reports/shift/:shiftId', protect, saleCtrl.getShiftReport);
 router.get('/audit-logs', protect, saleCtrl.getAuditLogs);
 
 // ─── Receipt template (company-wide, edited from POS admin) ───────────────────
+router.put('/additional-charges', protect, receiptCtrl.updateCharges);
+router.get('/print-settings', protect, receiptCtrl.getPrintSettings);
+router.put('/print-settings', protect, receiptCtrl.updatePrintSettings);
 router.get('/receipt-settings', protect, receiptCtrl.getReceiptSettings);
 router.put('/receipt-settings', protect, receiptCtrl.updateReceiptSettings);
 

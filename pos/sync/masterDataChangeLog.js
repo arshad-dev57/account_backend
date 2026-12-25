@@ -52,6 +52,8 @@ function productPayload(product, categoryRow, isDeleted = false) {
     barcode: product.barcodeNumber || product.barcodeNumber || product.barcode || '',
     price: Number(product.sellingPrice ?? product.sellingPrice ?? 0),
     sellingPrice: Number(product.sellingPrice ?? product.price ?? 0),
+    wholesalePrice: Number(product.wholesalePrice ?? 0),
+    minWholesaleQty: Number(product.minWholesaleQty ?? 0),
     costPrice: Number(product.costPrice ?? product.cost_price ?? product.landingCost ?? 0),
     taxRate: Number(product.taxRate ?? product.taxRate ?? 0),
     taxType: product.taxType || product.taxType || 'Exclusive',

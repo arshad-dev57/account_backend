@@ -131,3 +131,78 @@ exports.updateReceiptSettings = async (req, res) => {
     res.status(500).json({ success: false, message: error.message });
   }
 };
+
+// Store the bill format separately so template edits cannot reset it.
+function printKey(companyId) {
+  return { category: 'pos_print', name: 'sale_format', companyId };
+}
+
+exports.getPrintSettings = async (req, res) => {
+  const companyId = req.user?.companyId;
+  if (!companyId) return res.status(400).json({ success: false, message: 'Select a company first' });
+  try {
+    const [row, charges] = await Promise.all(['sale_format', 'additional_charges'].map(name =>
+      prisma.setting.findUnique({
+        where: { category_name_companyId: { ...printKey(companyId), name } },
+        select: { metadata: true },
+      })
+    ));
+    // Unconfigured companies keep their existing device preference.
+    return res.json({ success: true, data: { salePrintMode: row?.metadata?.salePrintMode ?? null, additionalCharges: charges?.metadata ?? {} } });
+  } catch (err) {
+    console.error('[pos.printSettings.get]', err);
+    return res.status(500).json({ success: false, message: 'Could not load print settings' });
+  }
+};
+
+exports.updatePrintSettings = async (req, res) => {
+  const companyId = req.user?.companyId;
+  if (!companyId) return res.status(400).json({ success: false, message: 'Select a company first' });
+  if (!canEdit(req.user)) {
+    return res.status(403).json({ success: false, message: 'An administrator or manager must change the print format' });
+  }
+  const mode = req.body?.salePrintMode;
+  if (!['receipt', 'report'].includes(mode)) {
+    return res.status(400).json({ success: false, message: 'Choose receipt or report' });
+  }
+  const key = printKey(companyId);
+  const values = { metadata: { salePrintMode: mode }, updatedBy: req.user.id };
+  try {
+    const row = await prisma.setting.upsert({
+      where: { category_name_companyId: key },
+      create: { ...key, ...values, createdBy: req.user.id },
+      update: values,
+      select: { metadata: true },
+    });
+    return res.json({ success: true, data: row.metadata });
+  } catch (err) {
+    console.error('[pos.printSettings.put]', err);
+    return res.status(500).json({ success: false, message: 'Could not save print settings' });
+  }
+};
+
+exports.updateCharges = async (req, res) => {
+  const companyId = req.user?.companyId;
+  if (!companyId) return res.status(400).json({ success: false, message: 'Select a company first' });
+  if (!canEdit(req.user)) {
+    return res.status(403).json({ success: false, message: 'An administrator or manager must change charges' });
+  }
+  const { shipping, packaging, adjustment } = req.body || {};
+  if (![shipping, packaging, adjustment].every(value => typeof value === 'boolean')) {
+    return res.status(400).json({ success: false, message: 'Each charge must be enabled or disabled' });
+  }
+  const key = { ...printKey(companyId), name: 'additional_charges' };
+  const values = { metadata: { shipping, packaging, adjustment }, updatedBy: req.user.id };
+  try {
+    const row = await prisma.setting.upsert({
+      where: { category_name_companyId: key },
+      create: { ...key, ...values, createdBy: req.user.id },
+      update: values,
+      select: { metadata: true },
+    });
+    return res.json({ success: true, data: row.metadata });
+  } catch (err) {
+    console.error('[pos.charges]', err);
+    return res.status(500).json({ success: false, message: 'Could not save charges' });
+  }
+};

@@ -1,3 +1,4 @@
+const { invoiceAmounts } = require('./invoiceAmounts');
 
 const prisma = require('../../prisma/client');
 const { randomUUID } = require('crypto');
@@ -124,7 +125,66 @@ async function resolveDebitAccountForPayment(tx, companyId, userId, paymentMetho
 
 class POSSaleModel {
 
-  static async completeSale(data, existingTx) {
+  static async updateSale({ saleId, companyId, createdBy, input }) {
+    const { items, payments, discountTotal, taxTotal, additionalCharges, customerId } = input;
+    if (!Array.isArray(items) || !items.length || items.some(i =>
+      !i || !Number.isFinite(i.quantity) || i.quantity <= 0 ||
+      !Number.isFinite(i.unitPrice) || i.unitPrice < 0 || !String(i.productName || '').trim() ||
+      !Number.isFinite(i.conversionFactor ?? 1) || (i.conversionFactor ?? 1) <= 0
+    ) || !Array.isArray(payments) || !payments.length ||
+      payments.some(p => !p || !String(p.paymentMethod || '').trim()) ||
+      !Number.isFinite(discountTotal) || discountTotal < 0 ||
+      !Number.isFinite(taxTotal) || taxTotal < 0 || !additionalCharges) {
+      throw new Error('Invalid sale items, payments or totals');
+    }
+    return prisma.$transaction(async tx => {
+      const old = await tx.pOSSale.findFirst({
+        where: { id: saleId, companyId },
+        include: { items: true, returns: true, shift: true, journalEntry: { include: { lines: true } } },
+      });
+      if (!old || old.status !== 'Completed' || old.invoiceId || old.orderId ||
+          old.returns.length || !old.journalEntry?.lines?.length || old.journalEntry.status !== 'Posted') {
+        throw new Error('Only completed, unconverted sales without returns can be edited');
+      }
+      if (old.shift.status !== 'Open') throw new Error('This shift has closed');
+      if (old.updatedAt.getTime() !== Date.parse(input.expectedUpdatedAt)) {
+        throw new Error('Sale changed. Refresh from cloud before editing.');
+      }
+      if (customerId && !await tx.customer.findFirst({ where: { id: customerId, companyId } })) {
+        throw new Error('Customer not found');
+      }
+      const { normalizeItemType } = require('../services/recipeStockService');
+      const ids = [...new Set([...old.items, ...items].map(i => i.productId).filter(Boolean))];
+      const products = await tx.product.findMany({ where: { id: { in: ids }, companyId } });
+      if (products.length !== ids.length || products.some(p => p.isBatchManaged || p.isExpiryManaged ||
+          normalizeItemType(p.itemType) === 'MENU_ITEM')) {
+        throw new Error('Cannot revise missing products, recipes or batch-managed stock');
+      }
+      if (old.items.some(i => i.taxRate || i.batchNumber)) throw new Error('Cannot revise item-level taxes or batches');
+      // Reverse and repost in one transaction. A failed validation rolls back both.
+      await POSSaleModel.voidSale({ saleId, companyId, createdBy, reason: 'Updating sale' }, tx, old.journalEntry.lines);
+      const result = await POSSaleModel.completeSale({
+        id: old.id, companyId, createdBy, terminalId: old.terminalId, shiftId: old.shiftId,
+        customerId, customerName: input.customerName, customerPhone: input.customerPhone,
+        customerEmail: customerId && customerId === old.customerId ? old.customerEmail : null,
+        items: items.map(i => ({
+          productId: i.productId, productName: i.productName, sku: i.sku,
+          unitName: i.unitName, stockUnitName: i.stockUnitName, productUnitId: i.productUnitId,
+          conversionFactor: i.conversionFactor, allowFractionalQty: i.allowFractionalQty,
+          quantity: i.quantity, unitPrice: i.unitPrice, discountPct: i.discountPct, discount: i.discountPct,
+        })),
+        payments, discountTotal, taxTotal, additionalCharges, notes: input.notes,
+        invoiceDetails: input.invoiceDetails || {}, isOffline: old.isOffline, offlineCreatedAt: old.offlineCreatedAt,
+        salesPersonId: old.salesPersonId, commissionPercent: old.commissionPercent, allowMissingSalesAgent: true,
+      }, tx, old);
+      if (result.sale.grandTotal !== input.grandTotal || result.sale.items.length !== items.length ||
+          result.sale.subtotal < discountTotal ||
+          result.sale.fiscalYearId !== old.fiscalYearId) throw new Error('Invoice totals, items or fiscal year changed');
+      return result.sale;
+    }, { isolationLevel: 'Serializable', timeout: 30000 });
+  }
+
+  static async completeSale(data, existingTx, revision = null) {
     const {
       id, shiftId, terminalId, customerId, customerName, customerEmail, customerPhone,
       items, payments, discountTotal = 0, taxTotal = 0, notes,
@@ -139,7 +199,7 @@ class POSSaleModel {
     } = data;
     const linkedRestaurantOrderId = restaurantOrderId || orderId || null;
 
-    if (id) {
+    if (id && !revision) {
       const existing = await (existingTx || prisma).pOSSale.findFirst({
         where: { id, companyId },
         include: { items: true, payments: true },
@@ -172,7 +232,11 @@ class POSSaleModel {
       const unitName = String(item.unitName || draftUom.salesUnit || 'Pcs').trim() || 'Pcs';
 
       const lineTotal = parseFloat((quantity * item.unitPrice).toFixed(2));
-      const discountAmt = item.discount ? parseFloat((lineTotal * item.discount / 100).toFixed(2)) : 0;
+      const discountPct = data.additionalCharges !== undefined ? Number(item.discountPct ?? 0) : item.discount;
+      if (data.additionalCharges !== undefined && (!Number.isFinite(discountPct) || discountPct < 0 || discountPct > 100)) {
+        throw new Error('Invalid item discount');
+      }
+      const discountAmt = discountPct ? parseFloat((lineTotal * discountPct / 100).toFixed(2)) : 0;
       const taxableAmt = lineTotal - discountAmt;
       const pricing = String(item.pricingModel || item.taxType || 'exclusive').toLowerCase();
       const inclusive = taxOn && pricing.includes('inclusive');
@@ -188,7 +252,11 @@ class POSSaleModel {
       const finalLineTotal = inclusive
         ? parseFloat(taxableAmt.toFixed(2))
         : parseFloat((taxableAmt + taxAmount).toFixed(2));
-      subtotal += lineTotal;
+      // Mobile invoice subtotals already include line discounts. The separate
+      // discountTotal applies once to the entire order.
+      subtotal += data.additionalCharges === undefined
+        ? lineTotal
+        : quantity * item.unitPrice * (1 - discountPct / 100);
       processedItems.push({
         ...item,
         quantity,
@@ -206,19 +274,20 @@ class POSSaleModel {
       });
     }
 
+    if (data.additionalCharges !== undefined) subtotal = Math.round(subtotal * 100) / 100;
     const anyInclusive = processedItems.some((i) => i.inclusive);
     const appliedTaxTotal = taxOn ? taxTotal : 0;
-    const grandTotal = parseFloat(
-      (anyInclusive ? subtotal - discountTotal : subtotal - discountTotal + appliedTaxTotal).toFixed(2)
-    );
-    const paidAmount = payments.reduce((s, p) => s + p.amount, 0);
-    const changeAmount = parseFloat((paidAmount - grandTotal).toFixed(2));
+    const { grandTotal, paidAmount, changeAmount, charges } = invoiceAmounts({
+      base: subtotal - discountTotal + (anyInclusive ? 0 : appliedTaxTotal),
+      payments,
+      additionalCharges: data.additionalCharges,
+    });
 
-    const invoiceNumber = generatePOSInvoiceNumber();
+    const invoiceNumber = revision?.invoiceNumber || generatePOSInvoiceNumber();
 
     const run = async (tx) => {
       const cutover = await getFifoCutover(tx, companyId, { lock: true });
-      if (cutover && id) {
+      if (cutover && id && !revision) {
         const existing = await tx.pOSSale.findFirst({ where: { id, companyId }, include: { items: true, payments: true } });
         if (existing) return { sale: existing, journalEntry: null, duplicate: true };
       }
@@ -468,7 +537,9 @@ class POSSaleModel {
         }
       }
 
-      const sale = await tx.pOSSale.create({
+      const write = revision ? 'update' : 'create';
+      const sale = await tx.pOSSale[write]({
+        ...(revision && { where: { id: revision.id } }),
         data: {
           id: id || randomUUID(),
           invoiceNumber,
@@ -485,6 +556,12 @@ class POSSaleModel {
           paidAmount,
           changeAmount,
           notes: notes || null,
+          ...(charges && { deviceInfo: {
+            ...(revision?.deviceInfo || {}),
+            additionalCharges: charges,
+            ...(data.invoiceDetails && typeof data.invoiceDetails === 'object'
+              ? { invoiceDetails: data.invoiceDetails } : {}),
+          } }),
           salesPerson: commission.salesPerson?.name || null,
           salesPersonId: commission.salesPerson?.id || null,
           commissionPercent: commission.commissionPercent,
@@ -497,8 +574,9 @@ class POSSaleModel {
           isOffline,
           offlineCreatedAt: offlineCreatedAt ? new Date(offlineCreatedAt) : null,
           companyId,
-          createdBy,
+          createdBy: revision?.createdBy || createdBy,
           items: {
+            ...(revision && { deleteMany: {} }),
             create: processedItems.map(item => ({
               productId: item.productId || null,
               productName: item.productName,
@@ -510,7 +588,7 @@ class POSSaleModel {
               productUnitId: item.productUnitId || null,
               batchNumber: item.batchNumber || null,
               unitPrice: item.unitPrice,
-              discount: item.discount || 0,
+              discount: item.discountPct ?? item.discount ?? 0,
               taxRate: item.taxRate || 0,
               taxAmount: item.taxAmount || 0,
               lineTotal: item.lineTotal,
@@ -518,6 +596,7 @@ class POSSaleModel {
             }))
           },
           payments: {
+            ...(revision && { deleteMany: {} }),
             create: payments.map(pmt => ({
               paymentMethod: pmt.paymentMethod,
               amount: pmt.amount,
@@ -740,7 +819,7 @@ class POSSaleModel {
     };
     return existingTx ? run(existingTx) : prisma.$transaction(run);
   }
-  static async voidSale({ saleId, companyId, createdBy, reason }, existingTx) {
+  static async voidSale({ saleId, companyId, createdBy, reason }, existingTx, reversalLines = null) {
     const run = async (tx) => {
       const cutover = await getFifoCutover(tx, companyId, { lock: true });
       const sale = await tx.pOSSale.findFirst({
@@ -757,7 +836,7 @@ class POSSaleModel {
 
       let totalCOGS = 0;
       for (const item of sale.items) {
-        if (!item.productId) continue;
+        if (!item.productId || (reversalLines && item.baseQuantity === 0)) continue;
         const product = await tx.product.findFirst({ where: { id: item.productId, companyId } });
         if (!product) continue;
 
@@ -846,6 +925,14 @@ class POSSaleModel {
         });
       }
 
+      if (reversalLines) {
+        // Reverse the actual posted cost, even if product costs changed since checkout.
+        jeLines.length = 0;
+        for (const line of reversalLines) {
+          jeLines.push({ accountId: line.accountId, accountName: line.accountName,
+            accountCode: line.accountCode, debit: line.credit, credit: line.debit });
+        }
+      }
       const journalEntry = await tx.journalEntry.create({
         data: {
           entryNumber: generateJENumber(),
@@ -1071,7 +1158,7 @@ class POSSaleModel {
           // Offline POS may not have captured a salesperson; don't block the whole sync queue
           allowMissingSalesAgent: true,
         });
-        results.push({ id: tx.id, invoiceNumber: result.sale.invoiceNumber, status: 'success' });
+        results.push({ id: tx.id, invoiceNumber: result.sale.invoiceNumber, updatedAt: result.sale.updatedAt, status: 'success' });
       } catch (err) {
         results.push({ id: tx.id || tx.saleId, status: 'failed', reason: err.message });
       }
