@@ -78,6 +78,7 @@ router.put   ('/recipes/:menuProductId', protect, recipeCtrl.upsertRecipe);
 router.delete('/recipes/:menuProductId', protect, recipeCtrl.deleteRecipe);
 
 // ─── Products (POS-optimized search with barcode) ─────────────────────────────
+router.put('/products/:id/image', protect, require('../controllers/productImageController').saveProductImage);
 router.get('/products/search', protect, saleCtrl.searchProducts);
 router.get('/products/barcode/:code', protect, saleCtrl.getProductByBarcode);
 
@@ -92,6 +93,7 @@ router.get('/reports/shift/:shiftId', protect, saleCtrl.getShiftReport);
 router.get('/audit-logs', protect, saleCtrl.getAuditLogs);
 
 // ─── Receipt template (company-wide, edited from POS admin) ───────────────────
+router.put('/item-codes', protect, receiptCtrl.updateItemCodes);
 router.put('/additional-charges', protect, receiptCtrl.updateCharges);
 router.get('/print-settings', protect, receiptCtrl.getPrintSettings);
 router.put('/print-settings', protect, receiptCtrl.updatePrintSettings);

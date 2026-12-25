@@ -17,7 +17,15 @@ test('print format is a company preference independent of the receipt template',
       return row;
     },
   };
-  require.cache[prismaPath] = { exports: { setting } };
+  const unitOfMeasure = {
+    async findMany({ where }) {
+      return where.companyId === 'a' && where.isActive ? [
+        { id: 'box', code: 'BOX', name: 'Box', conversionsFrom: [{ toUomId: 'pc', conversionFactor: 24 }] },
+        { id: 'pc', code: 'PCS', name: 'Pieces', conversionsFrom: [] },
+      ] : [];
+    }
+  };
+  require.cache[prismaPath] = { exports: { setting, unitOfMeasure } };
   const controller = require(controllerPath);
   delete require.cache[controllerPath];
   if (original) require.cache[prismaPath] = original;
@@ -31,7 +39,7 @@ test('print format is a company preference independent of the receipt template',
       json(body) { this.body = body; },
     };
     if (typeof mode === 'object') {
-      await controller.updateCharges({ ...req, body: mode }, res);
+      await (Object.hasOwn(mode, 'itemCodesEnabled') ? controller.updateItemCodes : controller.updateCharges)({ ...req, body: mode }, res);
       return res;
     }
     await (mode === undefined ? controller.getPrintSettings : controller.updatePrintSettings)(req, res);
@@ -55,7 +63,16 @@ test('print format is a company preference independent of the receipt template',
   assert.deepEqual((await call('a')).body.data.additionalCharges, flags);
   assert.deepEqual((await call('other')).body.data.additionalCharges, {});
   assert.equal((await call('a')).body.data.salePrintMode, 'receipt');
-  assert.equal(rows.size, 2);
+  assert.equal((await call('a', {itemCodesEnabled: true}, 'cashier')).code, 403);
+  assert.equal((await call('a', {itemCodesEnabled: 1})).code, 400);
+  assert.equal((await call('a', {itemCodesEnabled: true})).code, 200);
+  assert.equal((await call('a')).body.data.itemCodesEnabled, true);
+  assert.equal((await call('other')).body.data.itemCodesEnabled, false);
+  assert.equal((await call('a', {itemCodesEnabled: false})).code, 200);
+  assert.equal((await call('a')).body.data.itemCodesEnabled, false);
+  assert.deepEqual((await call('a')).body.data.itemUnits[0].factors, { PCS: 24 });
+  assert.deepEqual((await call('other')).body.data.itemUnits, []);
+  assert.equal(rows.size, 3);
   assert.equal([...rows.values()][0].category, 'pos_print');
 });
 

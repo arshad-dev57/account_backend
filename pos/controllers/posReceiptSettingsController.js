@@ -141,14 +141,37 @@ exports.getPrintSettings = async (req, res) => {
   const companyId = req.user?.companyId;
   if (!companyId) return res.status(400).json({ success: false, message: 'Select a company first' });
   try {
-    const [row, charges] = await Promise.all(['sale_format', 'additional_charges'].map(name =>
+    const [row, charges, codes] = await Promise.all(['sale_format', 'additional_charges', 'item_codes'].map(name =>
       prisma.setting.findUnique({
         where: { category_name_companyId: { ...printKey(companyId), name } },
         select: { metadata: true },
       })
     ));
+    // Unit data is optional on older installations. Preserve their cached units on read failure.
+    let itemUnits;
+    try {
+      const units = await prisma.unitOfMeasure.findMany({
+        where: { companyId, isActive: true }, orderBy: { name: 'asc' },
+        select: {
+          id: true, code: true, name: true,
+          conversionsFrom: {
+            where: { companyId, isActive: true },
+            select: { toUomId: true, conversionFactor: true },
+          },
+        },
+      });
+      const codes = new Map(units.map(u => [u.id, u.code]));
+      itemUnits = units.map(u => ({
+        code: u.code, name: u.name,
+        factors: Object.fromEntries(u.conversionsFrom
+          .filter(c => codes.has(c.toUomId) && c.conversionFactor > 0)
+          .map(c => [codes.get(c.toUomId), c.conversionFactor])),
+      }));
+    } catch (err) {
+      console.error('[pos.itemUnits]', err.code || 'Unit lookup failed');
+    }
     // Unconfigured companies keep their existing device preference.
-    return res.json({ success: true, data: { salePrintMode: row?.metadata?.salePrintMode ?? null, additionalCharges: charges?.metadata ?? {} } });
+    return res.json({ success: true, data: { itemUnits, salePrintMode: row?.metadata?.salePrintMode ?? null, additionalCharges: charges?.metadata ?? {}, itemCodesEnabled: codes?.metadata?.itemCodesEnabled === true } });
   } catch (err) {
     console.error('[pos.printSettings.get]', err);
     return res.status(500).json({ success: false, message: 'Could not load print settings' });
@@ -204,5 +227,26 @@ exports.updateCharges = async (req, res) => {
   } catch (err) {
     console.error('[pos.charges]', err);
     return res.status(500).json({ success: false, message: 'Could not save charges' });
+  }
+};
+
+exports.updateItemCodes = async (req, res) => {
+  const companyId = req.user?.companyId;
+  if (!companyId) return res.status(400).json({ success: false, message: 'Select a company first' });
+  if (!canEdit(req.user)) return res.status(403).json({ success: false, message: 'An administrator or manager must change item scanning' });
+  const enabled = req.body?.itemCodesEnabled;
+  if (typeof enabled !== 'boolean') return res.status(400).json({ success: false, message: 'Choose enabled or disabled' });
+  const key = { ...printKey(companyId), name: 'item_codes' };
+  const values = { metadata: { itemCodesEnabled: enabled }, updatedBy: req.user.id };
+  try {
+    const row = await prisma.setting.upsert({
+      where: { category_name_companyId: key },
+      create: { ...key, ...values, createdBy: req.user.id },
+      update: values,
+      select: { metadata: true },
+    });
+    return res.json({ success: true, data: row.metadata });
+  } catch {
+    return res.status(500).json({ success: false, message: 'Could not save item scanning' });
   }
 };

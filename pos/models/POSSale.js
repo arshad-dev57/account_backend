@@ -537,6 +537,26 @@ class POSSaleModel {
         }
       }
 
+      const invoiceDetails = data.invoiceDetails && typeof data.invoiceDetails === 'object'
+        ? { ...data.invoiceDetails } : null;
+      if (customerId) {
+        const loyaltyEarn = Math.max(0, Math.floor(grandTotal)); // 1 point per currency unit
+        const customer = await tx.customer.update({
+          where: { id: customerId, companyId },
+          select: { loyaltyPoints: true, outstandingBalance: true },
+          data: {
+            totalOrders: { increment: 1 },
+            totalSpent: { increment: grandTotal },
+            lastOrderDate: new Date(),
+            loyaltyPoints: { increment: loyaltyEarn }
+          }
+        }).catch(() => null);
+        if (customer && invoiceDetails) {
+          invoiceDetails.earnedPoints = loyaltyEarn;
+          invoiceDetails.availablePoints = customer.loyaltyPoints;
+          invoiceDetails.previousBalance ??= customer.outstandingBalance;
+        }
+      }
       const write = revision ? 'update' : 'create';
       const sale = await tx.pOSSale[write]({
         ...(revision && { where: { id: revision.id } }),
@@ -559,8 +579,7 @@ class POSSaleModel {
           ...(charges && { deviceInfo: {
             ...(revision?.deviceInfo || {}),
             additionalCharges: charges,
-            ...(data.invoiceDetails && typeof data.invoiceDetails === 'object'
-              ? { invoiceDetails: data.invoiceDetails } : {}),
+            ...(invoiceDetails && { invoiceDetails }),
           } }),
           salesPerson: commission.salesPerson?.name || null,
           salesPersonId: commission.salesPerson?.id || null,
@@ -606,18 +625,6 @@ class POSSaleModel {
         },
         include: { items: true, payments: true }
       });
-      if (customerId) {
-        const loyaltyEarn = Math.max(0, Math.floor(grandTotal)); // 1 point per currency unit
-        await tx.customer.update({
-          where: { id: customerId },
-          data: {
-            totalOrders: { increment: 1 },
-            totalSpent: { increment: grandTotal },
-            lastOrderDate: new Date(),
-            loyaltyPoints: { increment: loyaltyEarn }
-          }
-        }).catch(() => { }); // Non-fatal
-      }
       await tx.pOSAuditLog.create({
         data: { action: 'Sale', details: `POS Sale ${invoiceNumber} — Total: ${grandTotal}`, companyId, createdBy }
       });

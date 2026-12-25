@@ -33,6 +33,13 @@ test('sale revision replaces the original lines, reverses the posted journal and
         return { ...data, items: data.items.create, payments: data.payments.create };
       },
     },
+    customer: {
+      findFirst: async () => ({ id: 'buyer' }),
+      update: async ({ where, data }) => {
+        assert.deepEqual(where, { id: 'buyer', companyId: 'c' });
+        return { loyaltyPoints: 7 + data.loyaltyPoints.increment, outstandingBalance: 80 };
+      },
+    },
     product: { findMany: async () => [] },
     companyTaxProfile: { findUnique: async () => null },
     chartOfAccount: { findFirst: async () => ({ id: 'account' }) },
@@ -54,6 +61,7 @@ test('sale revision replaces the original lines, reverses the posted journal and
   stub('../services/salesAgentSettingsService', { resolveAgentCommission: async () => ({}) });
   const model = require('../pos/models/POSSale');
   const input = {
+    customerId: 'buyer', invoiceDetails: { transport: { 'Rider Name': 'Rider' } },
     expectedUpdatedAt: old.updatedAt.toISOString(), grandTotal: 100, taxTotal: 0, discountTotal: 0,
     items: [{ productName: 'Tea', quantity: 2, unitPrice: 50 }],
     payments: [{ paymentMethod: 'Cash', amount: 100 }], additionalCharges: {},
@@ -63,6 +71,9 @@ test('sale revision replaces the original lines, reverses the posted journal and
   assert.equal(result.invoiceNumber, old.invoiceNumber);
   assert.equal(result.createdBy, old.createdBy);
   assert.equal(result.grandTotal, 100);
+  assert.deepEqual(result.deviceInfo.invoiceDetails, {
+    transport: { 'Rider Name': 'Rider' }, earnedPoints: 100, availablePoints: 107, previousBalance: 80,
+  });
   assert.equal(journals.length, 2);
   assert.equal(journals[0][0].credit, 60);
   assert.equal(journals[0][1].debit, 60);
