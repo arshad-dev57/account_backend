@@ -388,5 +388,5 @@ function reportPrintLayout(report, valid, useActiveCompany = false) {
   };
 }
 
-exports.salesPrintLayout = reportPrintLayout('sales', ['sales_tax', 'procurement', 'confirmation', 'grid']);
+exports.salesPrintLayout = reportPrintLayout('sales', ['classic_sale', 'sales_tax', 'procurement', 'confirmation', 'grid']);
 exports.balanceSheetPrintLayout = reportPrintLayout('balance-sheet', ['standard', 'ledger', 'statement', 'blue'], true);

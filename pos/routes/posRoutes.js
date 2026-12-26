@@ -39,6 +39,8 @@ router.post ('/shifts/:shiftId/reopen',  protect, shiftCtrl.reopenShift);
 router.post ('/cash-flow',            protect, shiftCtrl.recordCashFlow);
 
 // ─── Sale Routes ──────────────────────────────────────────────────────────────
+router.get('/invoice-serial', protect, saleCtrl.invoiceSerialSettings);
+router.put('/invoice-serial', protect, saleCtrl.invoiceSerialSettings);
 router.get  ('/sales',            protect, saleCtrl.listSales);
 router.get  ('/sales/lookup',     protect, saleCtrl.lookupSale);
 router.post ('/sales',            protect, saleCtrl.completeSale);
@@ -47,6 +49,7 @@ router.post ('/sales/hold',       protect, saleCtrl.holdSale);
 router.post ('/sales/sync',       protect, saleCtrl.syncSales);
 router.put  ('/sales/:id',        protect, saleCtrl.updateSale);
 router.get  ('/sales/:id',        protect, saleCtrl.getSale);
+router.delete('/sales/:id',       protect, saleCtrl.deleteSale);
 router.delete('/sales/held/:id',  protect, saleCtrl.deleteHeldSale);
 router.post ('/sales/:id/convert-to-invoice', protect, saleCtrl.convertToInvoice);
 router.post ('/sales/:id/void',   protect, saleCtrl.voidSale);

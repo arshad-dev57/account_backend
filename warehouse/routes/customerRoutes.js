@@ -12,6 +12,7 @@
     router.get('/stats', customerController.getCustomerStats);
     router.get('/search', customerController.searchCustomers);
     router.get('/next-number', customerController.getNextCustomerNumber);
+    router.get('/pos-credit', customerController.getPosCredit);
     router.get('/:id', customerController.getCustomerById);
     router.get('/number/:customerNumber', customerController.getCustomerByNumber);
     router.get('/:id/orders', customerController.getCustomerOrders);

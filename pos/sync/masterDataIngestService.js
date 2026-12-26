@@ -483,7 +483,7 @@ async function upsertProducts({ companyId, userId, records, bySync }) {
   const existing = syncIds.length
     ? await prisma.product.findMany({
         where: { companyId, syncId: { in: syncIds } },
-        select: { id: true, syncId: true, sku: true, categoryId: true, subCategoryId: true },
+        select: { id: true, syncId: true, sku: true, categoryId: true, subCategoryId: true, isActive: true },
       })
     : [];
   const existingBySync = new Map(existing.filter((e) => e.syncId).map((e) => [e.syncId, e]));
@@ -493,7 +493,7 @@ async function upsertProducts({ companyId, userId, records, bySync }) {
   if (productIds.length) {
     const byId = await prisma.product.findMany({
       where: { companyId, id: { in: productIds } },
-      select: { id: true, syncId: true, sku: true, categoryId: true, subCategoryId: true },
+      select: { id: true, syncId: true, sku: true, categoryId: true, subCategoryId: true, isActive: true },
     });
     for (const row of byId) existingById.set(row.id, row);
   }
@@ -503,7 +503,7 @@ async function upsertProducts({ companyId, userId, records, bySync }) {
   if (skus.length) {
     const bySku = await prisma.product.findMany({
       where: { companyId, sku: { in: skus } },
-      select: { id: true, syncId: true, sku: true, categoryId: true, subCategoryId: true },
+      select: { id: true, syncId: true, sku: true, categoryId: true, subCategoryId: true, isActive: true },
     });
     for (const row of bySku) existingBySku.set(row.sku, row);
   }
@@ -539,6 +539,11 @@ async function upsertProducts({ companyId, userId, records, bySync }) {
       if (prev && rec.id && prev.id !== rec.id) prev = null;
       if (!prev && rec.id) prev = existingById.get(rec.id) || null;
       if (!prev && rec.sku) prev = existingBySku.get(rec.sku) || null;
+      // An offline upload must not undo a warehouse deactivation.
+      if (prev?.isActive === false && rec.isActive) {
+        failed.push({ syncId, name: rec.name, error: 'Product is inactive in the warehouse. Refresh the catalog before retrying.' });
+        continue;
+      }
       if (prev) {
         const data = {
           isActive: rec.isActive,

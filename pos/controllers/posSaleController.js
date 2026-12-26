@@ -202,7 +202,7 @@ const listSales = async (req, res) => {
     } = require('../../utils/accountingLocationHelper');
     const locId = normalizeLocationId(locationId);
     const filter = { companyId };
-    if (status)    filter.status   = status;
+    filter.status = status || { notIn: ['Cancelled', 'Voided'] };
     if (shiftId)   filter.shiftId  = shiftId;
     if (cashierId) filter.createdBy = cashierId;
     if (locId) Object.assign(filter, posSaleLocationWhere(locId));
@@ -884,6 +884,26 @@ const updateSale = async (req, res) => {
   }
 };
 
+// @desc  Delete a POS sale directly (reverses stock & journal if completed, then removes record)
+// @route DELETE /api/pos/sales/:id
+const deleteSale = async (req, res) => {
+  try {
+    const role = String(req.user.role || '').toLowerCase();
+    if (!['manager', 'admin', 'owner', 'superadmin'].includes(role)) {
+      return res.status(403).json({ success: false, message: 'Only managers or admins can delete sales' });
+    }
+    const result = await POSSaleModel.deleteSale({
+      saleId: req.params.id,
+      companyId: req.user.companyId,
+      createdBy: req.user.id,
+    });
+    res.json({ success: true, message: 'Sale deleted', data: result });
+  } catch (err) {
+    const statusCode = err.message === 'Sale not found' ? 404 : 400;
+    res.status(statusCode).json({ success: false, message: err.message });
+  }
+};
+
 // @desc  Void a completed POS sale
 // @route POST /api/pos/sales/:id/void
 const voidSale = async (req, res) => {
@@ -1039,8 +1059,22 @@ const getShiftReport = async (req, res) => {
   }
 };
 
+async function invoiceSerialSettings(req,res) {
+  const save = req.method === 'PUT';
+  if (save && !['manager','admin','owner','superadmin'].includes(String(req.user.role).toLowerCase()))
+    return res.status(403).json({success:false,message:'Only managers or admins can change invoice numbering.'});
+  try {
+    const {invoiceSerial} = require('../models/invoiceSerial');
+    const data = await prisma.$transaction(tx=>invoiceSerial(tx,req.user.companyId,req.user.id,save?'save':'preview',req.body));
+    res.json({success:true,data});
+  } catch(err) {
+    res.status(err.status || 500).json({success:false,message:err.status?err.message:'Unable to access invoice numbering.'});
+  }
+}
+
 module.exports = {
+  invoiceSerialSettings,
   completeSale, updateSale, syncSales, holdSale, getHeldSales, deleteHeldSale,
   listSales, lookupSale, getSale, listReturns, processReturn, getDailyReport, searchProducts, getProductByBarcode, getAuditLogs,
-  convertToInvoice, voidSale, verifyManager, getShiftReport
+  convertToInvoice, voidSale, deleteSale, verifyManager, getShiftReport
 };

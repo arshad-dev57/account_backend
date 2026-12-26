@@ -1,0 +1,14 @@
+const assert = require('node:assert/strict');
+const { packagedSaleUnit, sameSaleUnit, returnSignature } = require('../pos/models/saleUnits');
+const uom = { stockUnit: 'Pcs', salesUnit: 'Pack', salesFactor: 12 };
+const piece = { productId: 'a', unitName: 'Pcs', quantity: 1, conversionFactor: 1 };
+const pack = { ...piece, unitName: 'Pack', conversionFactor: 12 };
+const units = [{...piece, id:'piece'}, {...pack, id:'pack'}];
+assert.equal(packagedSaleUnit(units, piece, uom).id, 'piece');
+assert.equal(packagedSaleUnit(units, pack, uom).id, 'pack');
+assert.equal(packagedSaleUnit([], pack, uom).unitName,'Pack');
+assert.equal(packagedSaleUnit(units, piece, {...uom,stockUnit:'kg'}), undefined);
+assert.equal(sameSaleUnit(pack, piece), false);
+assert.equal(sameSaleUnit(piece, {...piece,unitName:'PCS'}), true);
+assert.notEqual(returnSignature([piece], true), returnSignature([pack], true));
+assert.equal(returnSignature([piece], false), returnSignature([pack], false));

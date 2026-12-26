@@ -711,7 +711,21 @@ const getCustomerCreditInfo = async (req, res) => {
   }
 };
 
+async function getPosCredit(req, res) {
+  const companyId = req.companyIdFilter ?? req.user.companyId;
+  if (!companyId) return res.status(400).json({ success: false, message: 'Company context required' });
+  try {
+    const { posCustomerCredit } = require('../../services/posCustomerCredit');
+    const invoices = await posCustomerCredit(prisma, companyId);
+    return res.json({ success: true, data: { companyId, invoices } });
+  } catch (error) {
+    console.error('POS credit lookup failed:', error.message);
+    return res.status(500).json({ success: false, message: 'Could not load POS credit balances' });
+  }
+}
+
 module.exports = {
+  getPosCredit,
   getCustomers, 
   getCustomerById, 
   getCustomerByNumber,

@@ -1,3 +1,4 @@
+const { packagedSaleUnit, sameSaleUnit, returnSignature } = require('./saleUnits');
 const { invoiceAmounts } = require('./invoiceAmounts');
 
 const prisma = require('../../prisma/client');
@@ -283,14 +284,18 @@ class POSSaleModel {
       additionalCharges: data.additionalCharges,
     });
 
-    const invoiceNumber = revision?.invoiceNumber || generatePOSInvoiceNumber();
+
 
     const run = async (tx) => {
       const cutover = await getFifoCutover(tx, companyId, { lock: true });
-      if (cutover && id && !revision) {
+      const serial = require('./invoiceSerial');
+      if (!revision) await serial.lockSerial(tx,companyId);
+      if (id && !revision) {
         const existing = await tx.pOSSale.findFirst({ where: { id, companyId }, include: { items: true, payments: true } });
         if (existing) return { sale: existing, journalEntry: null, duplicate: true };
       }
+      const invoiceNumber = revision?.invoiceNumber ||
+        (await serial.invoiceSerial(tx,companyId,createdBy,'allocate')).preview;
       const locationId = await resolveSaleLocationId(tx, {
         companyId,
         terminalId,
@@ -381,12 +386,12 @@ class POSSaleModel {
         const { allocateFefo } = require('../../warehouse/services/productBatchService');
 
         const units = await ensureProductUnits(tx, product);
-        const selectedUnit = findUnitInList(units, {
+        const uom = resolveProductUom(product);
+        const selectedUnit = packagedSaleUnit(units, item, uom) ?? findUnitInList(units, {
           productUnitId: item.productUnitId,
           unitName: item.unitName || item.salesUnitName,
           forSale: true,
         });
-        const uom = resolveProductUom(product);
         const factor = toNumber(
           item.conversionFactor ?? selectedUnit?.conversionFactor ?? uom.salesFactor,
           uom.salesFactor
@@ -406,7 +411,7 @@ class POSSaleModel {
         item.quantity = salesQty;
         item.baseQuantity = baseQty;
         item.conversionFactor = factor;
-        item.productUnitId = selectedUnit?.id || item.productUnitId || null;
+        item.productUnitId = selectedUnit ? selectedUnit.id : item.productUnitId || null;
         item.unitName = String(
           selectedUnit?.unitName || item.unitName || uom.salesUnit || product.stockUnitName || 'Pcs'
         ).trim();
@@ -692,7 +697,7 @@ class POSSaleModel {
       const returnItemsData = [];
 
       for (const ri of returnItems) {
-        const origItem = originalSale.items.find(i => i.productId === ri.productId);
+        const origItem = originalSale.items.find(i => sameSaleUnit(i, ri));
         if (!origItem) throw new Error(`Product ${ri.productId} not in original sale`);
 
         // Use original sale unit / conversion so historical returns stay correct
@@ -811,7 +816,7 @@ class POSSaleModel {
         include: { items: true }
       });
       const allReturned = originalSale.items.every(origItem => {
-        const returnedQty = returnItems.filter(ri => ri.productId === origItem.productId).reduce((s, ri) => s + ri.quantity, 0);
+        const returnedQty = returnItemsData.filter(ri => sameSaleUnit(origItem, ri)).reduce((s, ri) => s + ri.quantity, 0);
         return returnedQty >= origItem.quantity;
       });
       if (allReturned) {
@@ -992,6 +997,47 @@ class POSSaleModel {
     return existingTx ? run(existingTx) : prisma.$transaction(run);
   }
 
+  static async deleteSale({ saleId, companyId, createdBy }) {
+    return prisma.$transaction(async (tx) => {
+      const sale = await tx.pOSSale.findFirst({
+        where: { id: saleId, companyId },
+        include: { items: true, payments: true, returns: { select: { id: true } } }
+      });
+      if (!sale) throw new Error('Sale not found');
+      if (sale.invoiceId) {
+        throw new Error('Sale already converted to invoice — delete the invoice instead');
+      }
+      if (sale.returns && sale.returns.length > 0) {
+        throw new Error('Cannot delete a sale that has returns');
+      }
+
+      if (sale.status === 'Completed') {
+        await POSSaleModel.voidSale(
+          { saleId, companyId, createdBy, reason: 'Deleted by user' },
+          tx
+        );
+      }
+
+      await tx.restaurantOrder.updateMany({
+        where: { posSaleId: saleId },
+        data: { posSaleId: null }
+      });
+
+      await tx.pOSSale.delete({ where: { id: saleId } });
+
+      await tx.pOSAuditLog.create({
+        data: {
+          action: 'Delete',
+          details: `Deleted POS sale ${sale.invoiceNumber}`,
+          companyId,
+          createdBy
+        }
+      });
+
+      return { id: saleId, invoiceNumber: sale.invoiceNumber };
+    });
+  }
+
   static async batchSync(transactions, companyId, createdBy) {
     async function resolveOpenShiftId(shiftId) {
       if (shiftId && !String(shiftId).startsWith('local-shift-')) {
@@ -1054,6 +1100,7 @@ class POSSaleModel {
           if (!originalSaleId) throw new Error('Return is missing originalSaleId/saleId');
           const returnItems = (tx.returnItems || tx.items || []).map((ri) => ({
             productId: ri.productId,
+            unitName: ri.unitName,
             quantity: ri.quantity,
           }));
           if (returnItems.length === 0) throw new Error('Return has no items to refund');
@@ -1179,18 +1226,9 @@ class POSSaleModel {
       include: { items: true },
     });
     if (!returns.length) return null;
-    const signature = (items) =>
-      items
-        .filter((i) => i.quantity > 0)
-        .map((i) => `${i.productId}:${i.quantity}`)
-        .sort()
-        .join('|');
-    const targetSig = signature(returnItems);
-    return (
-      returns.find(
-        (r) => signature(r.items.map((i) => ({ productId: i.productId, quantity: i.quantity }))) === targetSig
-      ) || null
-    );
+    const includeUnits = returnItems.some(item => item.unitName);
+    const target = returnSignature(returnItems, includeUnits);
+    return returns.find(r => returnSignature(r.items, includeUnits) === target) || null;
   }
   static async findByInvoice(invoiceNumber, companyId) {
     return prisma.pOSSale.findFirst({

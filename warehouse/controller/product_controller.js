@@ -466,8 +466,18 @@ const getProducts = async (req, res) => {
         : ''
     );
 
+    // Only explicit company catalog pulls need deactivations. Absence from
+    // a filtered or incomplete product page is never proof of deletion.
+    const inactiveProducts = pageNum === 1 && req.query.includeInactiveIds === 'true' && companyId
+      ? await prisma.product.findMany({
+          where: { companyId, isActive: false },
+          select: { id: true, updatedAt: true },
+        })
+      : undefined;
+
     res.status(200).json({
       success: true,
+      inactiveProducts,
       count: data.length,
       data,
       locationId: locationId || null,
