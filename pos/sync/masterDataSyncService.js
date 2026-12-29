@@ -8,7 +8,7 @@
  */
 const crypto = require('crypto');
 const prisma = require('../../prisma/client');
-const { ENTITY, categoryPayload, productPayload } = require('./masterDataChangeLog');
+const { ENTITY, categoryPayload, productPayload, deletedProductIds } = require('./masterDataChangeLog');
 
 const DEFAULT_LIMIT = 200;
 const MAX_LIMIT = 500;
@@ -185,11 +185,11 @@ async function pullSnapshotPage(companyId, cursor, limit) {
     take: limit,
     include: {
       category: { select: { id: true, parentId: true } },
+      productUnits: true,
     },
   });
-  buckets.products = products.map((row) =>
-    productPayload(row, row.category, row.isActive === false)
-  );
+  const deleted = await deletedProductIds(companyId, products);
+  buckets.products = products.map(row => productPayload(row, row.category, deleted.has(row.id)));
 
   if (products.length === limit) {
     const last = products[products.length - 1];
@@ -234,15 +234,15 @@ function bucketChange(change) {
 async function pullChangelogPage(companyId, cursor, limit) {
   const seq = BigInt(cursor.seq || '0');
   let toSeq = cursor.toSeq != null ? BigInt(cursor.toSeq) : null;
-  if (toSeq == null) {
-    try {
-      const max = await prisma.posMasterSyncChange.aggregate({
-        where: { companyId },
-        _max: { id: true },
-      });
-      toSeq = max?._max?.id || 0n;
-    } catch {
-      toSeq = 0n;
+  // Completed cursors (including legacy ones) must see the next high-water mark.
+  if (toSeq == null || seq >= toSeq) {
+    const max = await prisma.posMasterSyncChange.aggregate({
+      where: { companyId },
+      _max: { id: true },
+    });
+    toSeq = max?._max?.id || 0n;
+    if (toSeq < seq) {
+      throw Object.assign(new Error('Expired sync cursor'), { code: 'CURSOR_INVALID' });
     }
   }
 

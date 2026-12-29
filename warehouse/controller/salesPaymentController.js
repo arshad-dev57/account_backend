@@ -106,13 +106,6 @@ const receivePayment = async (req, res) => {
       });
     }
 
-    if (!invoicePayments || invoicePayments.length === 0) {
-      return res.status(400).json({
-        success: false,
-        message: 'At least one invoice must be selected'
-      });
-    }
-
     if (!amount || amount <= 0) {
       return res.status(400).json({
         success: false,
@@ -130,7 +123,7 @@ const receivePayment = async (req, res) => {
       bankAccountName,
       reference,
       notes,
-      invoicePayments,
+      invoicePayments: Array.isArray(invoicePayments) ? invoicePayments : [],
       paymentDate: postingDate,
       userId,
       createdBy: userId,

@@ -96,9 +96,7 @@ class SalesPaymentReceivedModel {
         throw new Error('Customer is required');
       }
 
-      if (!invoicePayments || invoicePayments.length === 0) {
-        throw new Error('At least one invoice must be selected');
-      }
+      const allocations = Array.isArray(invoicePayments) ? invoicePayments : [];
 
       if (!amount || amount <= 0) {
         throw new Error('Payment amount must be greater than 0');
@@ -113,7 +111,7 @@ class SalesPaymentReceivedModel {
         companyId,
         customerId,
         amount,
-        invoicePayments,
+        invoicePayments: allocations,
       });
       const idemTag = idempotencyKey
         ? `[idem:${String(idempotencyKey).slice(0, 64)}]`
@@ -196,7 +194,7 @@ class SalesPaymentReceivedModel {
       let totalPaidAmount = 0;
       const validatedInvoices = [];
 
-      for (const inv of invoicePayments) {
+      for (const inv of allocations) {
         const invoice = await tx.salesInvoice.findFirst({
           where: {
             id: inv.invoiceId,
@@ -249,7 +247,7 @@ class SalesPaymentReceivedModel {
       }
 
       // ─── Validate Total Amount ──────────────────────────
-      if (Math.abs(totalPaidAmount - amount) > 0.01) {
+      if (validatedInvoices.length > 0 && Math.abs(totalPaidAmount - amount) > 0.01) {
         throw new Error('Total paid amount does not match invoice amounts');
       }
 
@@ -391,12 +389,14 @@ class SalesPaymentReceivedModel {
       }
 
       // ─── Get AR Record for first invoice ─────────────────
-      const firstInvoice = validatedInvoices[0].invoice;
-      const arRecord = await tx.accountsReceivable.findFirst({
-        where: {
-          invoiceId: firstInvoice.id
-        }
-      });
+      const firstInvoice = validatedInvoices[0]?.invoice || null;
+      const arRecord = firstInvoice
+        ? await tx.accountsReceivable.findFirst({
+            where: {
+              invoiceId: firstInvoice.id
+            }
+          })
+        : null;
 
       const noteParts = [notes || '', fpTag];
       if (idemTag) noteParts.push(idemTag);
@@ -421,13 +421,17 @@ class SalesPaymentReceivedModel {
           createdBy: createdBy,
           companyId: companyId,
           fiscalYearId: data.fiscalYearId,
-          invoicePayments: {
-            create: validatedInvoices.map((inv) => ({
-              invoiceId: inv.invoice.id,
-              invoiceNumber: inv.invoice.invoiceNumber,
-              amountPaid: inv.amountPaid,
-            })),
-          },
+          ...(validatedInvoices.length > 0
+            ? {
+                invoicePayments: {
+                  create: validatedInvoices.map((inv) => ({
+                    invoiceId: inv.invoice.id,
+                    invoiceNumber: inv.invoice.invoiceNumber,
+                    amountPaid: inv.amountPaid,
+                  })),
+                },
+              }
+            : {}),
         },
         include: {
           invoicePayments: {

@@ -10,6 +10,23 @@ const ENTITY = {
   PRODUCT: 'PRODUCT',
 };
 
+async function deletedProductIds(companyId, products) {
+  const ids = products.filter(product => product.isActive === false).map(product => product.id);
+  const deleted = new Set();
+  for (let start = 0; start < ids.length; start += 500) {
+    const changes = await prisma.posMasterSyncChange.findMany({
+      where: { companyId, entityType: ENTITY.PRODUCT, entityId: { in: ids.slice(start, start + 500) } },
+      orderBy: { id: 'desc' },
+      distinct: ['entityId'],
+      select: { entityId: true, isDeleted: true },
+    });
+    for (const change of changes) {
+      if (change.isDeleted) deleted.add(change.entityId);
+    }
+  }
+  return deleted;
+}
+
 function categoryEntityType(category) {
   return category?.parentId ? ENTITY.SUBCATEGORY : ENTITY.CATEGORY;
 }
@@ -36,9 +53,9 @@ function categoryPayload(category, isDeleted = false) {
 }
 
 function productPayload(product, categoryRow, isDeleted = false) {
-  const deleted = Boolean(isDeleted || product.isActive === false);
+  const deleted = Boolean(isDeleted || product.isDeleted);
   let categoryId = product.categoryId || null;
-  let subcategoryId = null;
+  let subcategoryId = product.subCategoryId || null;
   if (categoryRow?.parentId) {
     subcategoryId = categoryRow.id;
     categoryId = categoryRow.parentId;
@@ -48,6 +65,13 @@ function productPayload(product, categoryRow, isDeleted = false) {
     categoryId,
     subcategoryId,
     name: product.name,
+    supplierId: product.supplierId || null,
+    supplierName: product.supplierName || '',
+    categoryName: product.categoryName || '',
+    subcategoryName: product.subCategoryName || '',
+    description: product.description || '',
+    productType: product.productType,
+    qrCode: product.qrCode || '',
     sku: product.sku || product.sku || '',
     barcode: product.barcodeNumber || product.barcodeNumber || product.barcode || '',
     price: Number(product.sellingPrice ?? product.sellingPrice ?? 0),
@@ -93,7 +117,7 @@ function productPayload(product, categoryRow, isDeleted = false) {
             sortOrder: Number(u.sortOrder) || 0,
           }))
         : undefined,
-    isActive: !deleted,
+    isActive: product.isActive !== false && !deleted,
     isDeleted: deleted,
     updatedAt: (product.updatedAt || new Date()).toISOString(),
     syncId: product.syncId || null,
@@ -173,6 +197,7 @@ async function recordCategoryDeletes(categories) {
 
 module.exports = {
   ENTITY,
+  deletedProductIds,
   categoryPayload,
   productPayload,
   recordChange,

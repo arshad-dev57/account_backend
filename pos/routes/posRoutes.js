@@ -12,6 +12,12 @@ const receiptCtrl  = require('../controllers/posReceiptSettingsController');
 const restaurantCtrl = require('../controllers/restaurantOrderController');
 const settingsCtrl = require('../controllers/posSettingsController');
 const accountsSyncCtrl = require('../controllers/posAccountsSyncController');
+const purchases = require('../controllers/posPurchaseController');
+router.get('/purchases', protect, purchases.listPurchases);
+router.post('/purchases', protect, purchases.createPurchase);
+router.get('/purchase-payments', protect, purchases.listPurchasePayments);
+router.post('/purchase-payments', protect, purchases.payPurchase);
+router.get('/ledger/:kind/:id', protect, require('../controllers/partyLedger').getLedger);
 
 // ─── Company POS settings (type chosen from web POS hub) ─────────────────────
 router.get  ('/settings', protect, settingsCtrl.getSettings);

@@ -403,6 +403,9 @@ model Company {
   apptHolidays                     ApptHoliday[]                @relation("ApptHolidayCompany")
   apptBookings                     ApptBooking[]                @relation("ApptBookingCompany")
   apptBookingSettings              ApptBookingSettings?         @relation("ApptBookingSettingsCompany")
+  legacyParties                    LegacyParty[]                @relation("LegacyPartyCompany")
+  legacyLedgerEntries              LegacyLedgerEntry[]          @relation("LegacyLedgerEntryCompany")
+  legacyLedgerItems                LegacyLedgerItem[]           @relation("LegacyLedgerItemCompany")
 
   @@index([email])
   @@index([isActive])
@@ -2613,6 +2616,7 @@ model Customer {
   // Business Applications Suite
   pmProjects            PmProject[]            @relation("PmProjectCustomer")
   apptBookings          ApptBooking[]          @relation("ApptBookingCustomer")
+  legacyParties         LegacyParty[]          @relation("LegacyPartyCustomer")
 
   @@unique([email, companyId])
   @@index([customerNumber])
@@ -3037,6 +3041,7 @@ model Supplier {
   importSupplierQuotations ImportSupplierQuotation[]
   textileGodownLedgers     TextileGodownLedger[]     @relation("TextileGodownLedgerSupplier")
   textileTwistingBatches   TextileTwistingBatch[]    @relation("TextileTwistingBatchVendor")
+  legacyParties            LegacyParty[]             @relation("LegacyPartySupplier")
 
   @@unique([code, companyId])
   @@unique([email, companyId])
@@ -10376,20 +10381,6 @@ model ExportDispatch {
   company Company @relation("ExportDispatchCompany", fields: [companyId], references: [id], onDelete: Cascade)
 
   @@unique([companyId, dispatchNumber])
-  @@index([companyId, status])
-  @@index([orderId])
-  @@index([shipmentId])
-  @@map("export_dispatches")
-}
-
-model ExportFinanceLc {
-  id                 String    @id @default(uuid())
-  companyId          String    @map("company_id")
-  lcAdviceNumber     String    @map("lc_advice_number")
-  orderId            String    @map("order_id")
-  issuingBank        String    @map("issuing_bank")
-  advisingBank       String?   @map("advising_bank")
-  applicant          String    @map("applicant")
   lcValueForeign     Decimal   @default(0) @map("lc_value_foreign") @db.Decimal(18, 4)
   lcValueBase        Decimal   @default(0) @map("lc_value_base") @db.Decimal(18, 4)
   currency           String    @default("USD")
@@ -14679,4 +14670,87 @@ model ManufacturingCostPosting {
   @@unique([companyId, postingKey])
   @@index([companyId, productionOrderId, status])
   @@map("manufacturing_cost_postings")
+}
+
+// ============================================================
+// HISTORICAL LEGACY PARTY LEDGER (READ-ONLY IMPORT HISTORY)
+// ============================================================
+
+model LegacyParty {
+  id              String   @id @default(uuid())
+  companyId       String   @map("company_id")
+  legacyPartyId   Int      @map("legacy_party_id")
+  name            String
+  role            String   // CUSTOMER | SUPPLIER | BOTH | UNKNOWN
+  phone           String?
+  address         String?
+  legacyNameType  Int      @default(1) @map("legacy_name_type")
+  creditLimit     Decimal? @map("credit_limit") @db.Decimal(18, 4)
+  importedBalance Decimal  @default(0) @map("imported_balance") @db.Decimal(18, 4)
+  customerId      String?  @map("customer_id")
+  supplierId      String?  @map("supplier_id")
+  createdAt       DateTime @default(now()) @map("created_at")
+  updatedAt       DateTime @updatedAt @map("updated_at")
+
+  company  Company             @relation("LegacyPartyCompany", fields: [companyId], references: [id], onDelete: Cascade)
+  customer Customer?           @relation("LegacyPartyCustomer", fields: [customerId], references: [id], onDelete: SetNull)
+  supplier Supplier?           @relation("LegacyPartySupplier", fields: [supplierId], references: [id], onDelete: SetNull)
+  entries  LegacyLedgerEntry[]
+
+  @@unique([companyId, legacyPartyId])
+  @@index([companyId, customerId])
+  @@index([companyId, supplierId])
+  @@index([companyId, role])
+  @@map("legacy_parties")
+}
+
+model LegacyLedgerEntry {
+  id             String   @id @default(uuid())
+  companyId      String   @map("company_id")
+  partyId        String   @map("party_id")
+  legacyPartyId  Int      @map("legacy_party_id")
+  legacyTxnId    Int      @map("legacy_txn_id")
+  date           DateTime
+  type           String
+  refNo          String?  @map("ref_no")
+  debit          Decimal  @default(0) @db.Decimal(18, 4)
+  credit         Decimal  @default(0) @db.Decimal(18, 4)
+  runningBalance Decimal  @default(0) @map("running_balance") @db.Decimal(18, 4)
+  description    String   @default("")
+  createdAt      DateTime @default(now()) @map("created_at")
+
+  company Company            @relation("LegacyLedgerEntryCompany", fields: [companyId], references: [id], onDelete: Cascade)
+  party   LegacyParty        @relation(fields: [partyId], references: [id], onDelete: Cascade)
+  items   LegacyLedgerItem[]
+
+  @@unique([companyId, legacyTxnId])
+  @@index([companyId, partyId, date, legacyTxnId])
+  @@index([companyId, legacyPartyId, date, legacyTxnId])
+  @@map("legacy_ledger_entries")
+}
+
+model LegacyLedgerItem {
+  id           String  @id @default(uuid())
+  companyId    String  @map("company_id")
+  entryId      String  @map("entry_id")
+  legacyLineId Int     @map("legacy_line_id")
+  legacyTxnId  Int     @map("legacy_txn_id")
+  legacyItemId Int     @map("legacy_item_id")
+  itemName     String  @map("item_name")
+  quantity     Decimal @default(0) @db.Decimal(18, 4)
+  unitPrice    Decimal @default(0) @map("unit_price") @db.Decimal(18, 4)
+  lineTotal    Decimal @default(0) @map("line_total") @db.Decimal(18, 4)
+  tax          Decimal @default(0) @db.Decimal(18, 4)
+  discount     Decimal @default(0) @db.Decimal(18, 4)
+  legacyUnitId Int?    @map("legacy_unit_id")
+  unitName     String? @map("unit_name")
+
+  company Company           @relation("LegacyLedgerItemCompany", fields: [companyId], references: [id], onDelete: Cascade)
+  entry   LegacyLedgerEntry @relation(fields: [entryId], references: [id], onDelete: Cascade)
+
+  @@unique([companyId, legacyLineId])
+  @@index([companyId, entryId])
+  @@index([companyId, legacyTxnId])
+  @@index([companyId, legacyUnitId])
+  @@map("legacy_ledger_items")
 }

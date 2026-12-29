@@ -328,6 +328,11 @@ class POSSaleModel {
           // Mobile menu items stay on the device. Keep the sale (name, qty, price)
           // so other POS devices can fetch it, without touching cloud inventory.
           if (!cutover && (skipStockChecks || isOffline)) {
+            const inactive = await tx.product.findFirst({
+              where: { id: item.productId, companyId, isActive: false },
+              select: { id: true },
+            });
+            if (inactive) throw new Error(`Product is inactive: ${item.productName || item.productId}`);
             item.isCustom = true;
             item.productId = null;
             item.productUnitId = null;

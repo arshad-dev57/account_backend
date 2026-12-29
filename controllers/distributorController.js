@@ -1072,9 +1072,12 @@ exports.getCustomerLedger = async (req, res) => {
   try {
     const companyId = req.user.companyId;
     const { id } = req.params;
-    const { startDate, endDate, page = 1, limit = 50 } = req.query;
-    const start = dayStart(startDate);
-    const end = dayEnd(endDate);
+    const { startDate, endDate, page = 1, limit = 50, export: exportFormat, mode = 'summary' } = req.query;
+    const {
+      buildMergedPartyLedger,
+      generateLedgerExcel,
+      generateLedgerPdf,
+    } = require('../services/legacyPartyLedgerService');
 
     const customer = await prisma.customer.findFirst({
       where: { id, companyId, isDeleted: false },
@@ -1086,117 +1089,46 @@ exports.getCustomerLedger = async (req, res) => {
     }
 
     const currency = customer.company?.baseCurrency?.code || "PKR";
-    const invoiceScope = {
-      customerId: id,
+    const merged = await buildMergedPartyLedger({
       companyId,
-      isDeleted: false,
-      invoiceStatus: { not: "Cancelled" }
-    };
+      customerId: id,
+      startDate,
+      endDate,
+      includeItems: true,
+    });
 
-    const [invoices, payments, creditNotes] = await Promise.all([
-      prisma.salesInvoice.findMany({
-        where: { ...invoiceScope, ...dayRange("invoiceDate", start, end) },
-        orderBy: { invoiceDate: "asc" }
-      }),
-      prisma.salesPaymentReceived.findMany({
-        where: { customerId: id, companyId, isDeleted: false, ...dayRange("paymentDate", start, end) },
-        orderBy: { paymentDate: "asc" }
-      }),
-      prisma.creditNote.findMany({
-        where: { customerId: id, companyId, ...dayRange("date", start, end) },
-        orderBy: { date: "asc" }
-      })
-    ]);
-
-    let openingBalance = 0;
-    if (start) {
-      const [priorInvoices, priorPayments, priorCredits] = await Promise.all([
-        prisma.salesInvoice.aggregate({
-          where: { ...invoiceScope, invoiceDate: { lt: start } },
-          _sum: { grandTotal: true }
-        }),
-        prisma.salesPaymentReceived.aggregate({
-          where: { customerId: id, companyId, isDeleted: false, paymentDate: { lt: start } },
-          _sum: { amount: true }
-        }),
-        prisma.creditNote.aggregate({
-          where: { customerId: id, companyId, date: { lt: start } },
-          _sum: { amount: true }
-        })
-      ]);
-      openingBalance =
-        (priorInvoices._sum.grandTotal || 0) -
-        (priorPayments._sum.amount || 0) -
-        (priorCredits._sum.amount || 0);
+    if (exportFormat === 'excel') {
+      const buf = await generateLedgerExcel({
+        partyName: customer.name,
+        partyCode: customer.customerNumber,
+        currency,
+        startDate,
+        endDate,
+        ledgerData: merged,
+      });
+      res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+      res.setHeader('Content-Disposition', `attachment; filename="customer-ledger-${customer.customerNumber || customer.id}.xlsx"`);
+      return res.send(Buffer.from(buf));
+    }
+    if (exportFormat === 'pdf') {
+      const buf = generateLedgerPdf({
+        partyName: customer.name,
+        partyCode: customer.customerNumber,
+        currency,
+        startDate,
+        endDate,
+        ledgerData: merged,
+        mode: mode === 'detailed' ? 'detailed' : 'summary',
+      });
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `attachment; filename="customer-ledger-${customer.customerNumber || customer.id}.pdf"`);
+      return res.send(buf);
     }
 
-    const ledgerLines = [];
-
-    invoices.forEach((inv) => {
-      ledgerLines.push({
-        id: inv.id,
-        date: inv.invoiceDate,
-        documentNumber: inv.invoiceNumber,
-        documentType: "Invoice",
-        description: `Sales Invoice #${inv.invoiceNumber}`,
-        dueDate: inv.dueDate,
-        currency,
-        debit: inv.grandTotal || 0,
-        credit: 0,
-        refId: inv.id
-      });
-    });
-
-    payments.forEach((p) => {
-      ledgerLines.push({
-        id: p.id,
-        date: p.paymentDate,
-        documentNumber: p.paymentNumber,
-        documentType: "Payment",
-        description: `Payment Received #${p.paymentNumber} (${p.paymentMethod || "Cash"})`,
-        dueDate: null,
-        currency,
-        debit: 0,
-        credit: p.amount || 0,
-        refId: p.id
-      });
-    });
-
-    creditNotes.forEach((cn) => {
-      ledgerLines.push({
-        id: cn.id,
-        date: cn.date || cn.createdAt,
-        documentNumber: cn.creditNumber || "CN",
-        documentType: "Credit Note",
-        description: `Credit Note #${cn.creditNumber || ""}`,
-        dueDate: null,
-        currency,
-        debit: 0,
-        credit: cn.amount || 0,
-        refId: cn.id
-      });
-    });
-
-    ledgerLines.sort((a, b) => {
-      const dayA = new Date(a.date).toISOString().slice(0, 10);
-      const dayB = new Date(b.date).toISOString().slice(0, 10);
-      if (dayA !== dayB) return dayA < dayB ? -1 : 1;
-      const rank = { Invoice: 0, "Credit Note": 1, Payment: 2 };
-      const byRank = (rank[a.documentType] ?? 9) - (rank[b.documentType] ?? 9);
-      if (byRank !== 0) return byRank;
-      return new Date(a.date) - new Date(b.date);
-    });
-
-    let runningBalance = openingBalance;
-    let totalDebit = 0;
-    let totalCredit = 0;
-
-    const formattedLines = ledgerLines.map((line) => {
-      runningBalance += line.debit - line.credit;
-      totalDebit += line.debit;
-      totalCredit += line.credit;
-      return { ...line, runningBalance: round2(runningBalance) };
-    });
+    const formattedLines = merged.lines.map((line) => ({
+      ...line,
+      currency,
+    }));
 
     const p = Math.max(parseInt(page) || 1, 1);
     const l = Math.max(parseInt(limit) || 50, 1);
@@ -1206,12 +1138,7 @@ exports.getCustomerLedger = async (req, res) => {
       success: true,
       data: {
         customer: { id: customer.id, name: customer.name, customerNumber: customer.customerNumber },
-        summary: {
-          openingBalance: round2(openingBalance),
-          totalDebit: round2(totalDebit),
-          totalCredit: round2(totalCredit),
-          closingBalance: round2(runningBalance)
-        },
+        summary: merged.summary,
         pagination: {
           total: formattedLines.length,
           page: p,

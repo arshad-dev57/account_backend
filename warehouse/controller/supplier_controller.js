@@ -2,6 +2,12 @@
 
 const prisma = require('../../prisma/client');
 const { getCompanyBaseCurrency, getCurrencyById } = require('../../utils/multiCurrency');
+const {
+  getPartyBalanceMap,
+  buildMergedPartyLedger,
+  generateLedgerExcel,
+  generateLedgerPdf,
+} = require('../../services/legacyPartyLedgerService');
 
 // ─── HELPERS ────────────────────────────────────────────────
 const buildSupplierFilter = (companyId, search, status) => {
@@ -9,9 +15,11 @@ const buildSupplierFilter = (companyId, search, status) => {
     companyId: companyId // 👈 CRITICAL: Sirf current company ke suppliers
   };
 
-  // Status filter
+  // Status filter (exclude archived by default)
   if (status && status !== 'all') {
     filter.status = status;
+  } else {
+    filter.status = { not: 'archived' };
   }
 
   // Search across multiple fields
@@ -42,26 +50,74 @@ const buildSupplierFilter = (companyId, search, status) => {
 const getSuppliers = async (req, res) => {
   try {
     const companyId = req.user.companyId; // 👈 Current company
-    const { search, status, page = 1, limit = 20 } = req.query;
+    const { search, status, page = 1, limit = 20, nonZeroOnly, balanceFilter } = req.query;
 
     const filter = buildSupplierFilter(companyId, search, status);
 
     const pageNum = parseInt(page);
     const limitNum = parseInt(limit);
     const skip = (pageNum - 1) * limitNum;
+    const filterMode = String(balanceFilter || (nonZeroOnly === 'true' ? 'non_zero' : '')).toLowerCase();
 
-    // Get paginated suppliers
-    const [suppliers, total, stats] = await Promise.all([
-      prisma.supplier.findMany({
+    const stats = await getSupplierStatsInternal(companyId); // 👈 Company-specific stats
+    let suppliers = [];
+    let total = 0;
+
+    if (filterMode === 'non_zero' || filterMode === 'receivable' || filterMode === 'payable') {
+      const candidates = await prisma.supplier.findMany({
         where: filter,
-        skip,
-        take: limitNum,
         orderBy: { createdAt: 'desc' },
         include: { currency: true },
-      }),
-      prisma.supplier.count({ where: filter }),
-      getSupplierStatsInternal(companyId) // 👈 Company-specific stats
-    ]);
+      });
+      const { supplierBalances } = await getPartyBalanceMap(companyId, {
+        supplierIds: candidates.map((s) => s.id),
+      });
+      const filtered = candidates
+        .map((s) => {
+          const bal = supplierBalances.get(s.id) || {
+            balance: 0,
+            balanceType: 'Settled',
+            receivableBalance: 0,
+            payableBalance: 0,
+            legacyBalance: 0,
+            liveBalance: 0,
+          };
+          return { ...s, ...bal };
+        })
+        .filter((s) => {
+          if (filterMode === 'receivable') return s.balance > 0;
+          if (filterMode === 'payable') return s.balance < 0;
+          return Math.abs(s.balance) > 0;
+        });
+      total = filtered.length;
+      suppliers = filtered.slice(skip, skip + limitNum);
+    } else {
+      const [paged, cnt] = await Promise.all([
+        prisma.supplier.findMany({
+          where: filter,
+          skip,
+          take: limitNum,
+          orderBy: { createdAt: 'desc' },
+          include: { currency: true },
+        }),
+        prisma.supplier.count({ where: filter }),
+      ]);
+      total = cnt;
+      const { supplierBalances } = await getPartyBalanceMap(companyId, {
+        supplierIds: paged.map((s) => s.id),
+      });
+      suppliers = paged.map((s) => {
+        const bal = supplierBalances.get(s.id) || {
+          balance: 0,
+          balanceType: 'Settled',
+          receivableBalance: 0,
+          payableBalance: 0,
+          legacyBalance: 0,
+          liveBalance: 0,
+        };
+        return { ...s, ...bal };
+      });
+    }
 
     res.status(200).json({
       success: true,
@@ -1002,6 +1058,7 @@ const getSupplierLedger = async (req, res) => {
   try {
     const companyId = req.user.companyId;
     const supplierId = req.params.id;
+    const { startDate, endDate, export: exportFormat, mode = 'summary' } = req.query;
 
     const supplier = await prisma.supplier.findFirst({
       where: { id: supplierId, companyId },
@@ -1011,37 +1068,13 @@ const getSupplierLedger = async (req, res) => {
       return res.status(404).json({ success: false, message: 'Supplier not found' });
     }
 
-    const [invoices, payments, returns, creditNotes, purchaseOrders, expenses] = await Promise.all([
-      prisma.purchaseInvoice.findMany({
-        where: {
-          supplierId,
-          companyId,
-          isActive: true,
-          isDeleted: false,
-          invoiceStatus: { not: 'Cancelled' },
-        },
-        include: { currency: true, baseCurrency: true },
-        orderBy: { invoiceDate: 'asc' },
-      }),
-      prisma.purchasePaymentMake.findMany({
-        where: {
-          supplierId,
-          companyId,
-          status: { not: 'Cancelled' },
-        },
-        include: { currency: true, baseCurrency: true },
-        orderBy: { paymentDate: 'asc' },
-      }),
-      prisma.purchaseReturn.findMany({
-        where: {
-          supplierId,
-          companyId,
-          isActive: true,
-          isDeleted: false,
-          status: { not: 'Cancelled' },
-        },
-        include: { currency: true, baseCurrency: true },
-        orderBy: { returnDate: 'asc' },
+    const [merged, creditNotes, purchaseOrders, expenses] = await Promise.all([
+      buildMergedPartyLedger({
+        companyId,
+        supplierId,
+        startDate,
+        endDate,
+        includeItems: true,
       }),
       prisma.purchaseCreditNote.findMany({
         where: {
@@ -1087,103 +1120,34 @@ const getSupplierLedger = async (req, res) => {
       }),
     ]);
 
-    const entries = [];
-
-    for (const inv of invoices) {
-      const foreign = Number(inv.foreignAmount ?? inv.grandTotal) || 0;
-      const rate = Number(inv.exchangeRate) || 1;
-      const local = Number(inv.baseAmount ?? foreign * rate) || 0;
-      entries.push({
-        date: inv.invoiceDate,
-        documentType: 'Purchase Invoice',
-        documentNumber: inv.invoiceNumber,
-        documentId: inv.id,
-        description: `Purchase Invoice #${inv.invoiceNumber}`,
-        currencyCode: inv.currency?.code || supplier.currency?.code || null,
-        currencySymbol: inv.currency?.symbol || supplier.currency?.symbol || null,
-        foreignAmount: foreign,
-        exchangeRate: rate,
-        localAmount: local,
-        direction: 'debit',
+    const currency = supplier.currency?.code || 'PKR';
+    if (exportFormat === 'excel') {
+      const buf = await generateLedgerExcel({
+        partyName: supplier.name,
+        partyCode: supplier.code,
+        currency,
+        startDate,
+        endDate,
+        ledgerData: merged,
       });
+      res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+      res.setHeader('Content-Disposition', `attachment; filename="supplier-ledger-${supplier.code || supplier.id}.xlsx"`);
+      return res.send(Buffer.from(buf));
     }
-
-    for (const pay of payments) {
-      const foreign = Number(pay.foreignAmount ?? pay.amount) || 0;
-      const rate = Number(pay.exchangeRate) || 1;
-      const local = Number(pay.baseAmount ?? foreign * rate) || 0;
-      const method = pay.paymentMethod ? ` (${pay.paymentMethod})` : '';
-      entries.push({
-        date: pay.paymentDate,
-        documentType: 'Payment',
-        documentNumber: pay.paymentNumber,
-        documentId: pay.id,
-        description: `Payment Made #${pay.paymentNumber}${method}`,
-        currencyCode: pay.currency?.code || supplier.currency?.code || null,
-        currencySymbol: pay.currency?.symbol || supplier.currency?.symbol || null,
-        foreignAmount: foreign,
-        exchangeRate: rate,
-        localAmount: local,
-        direction: 'credit',
+    if (exportFormat === 'pdf') {
+      const buf = generateLedgerPdf({
+        partyName: supplier.name,
+        partyCode: supplier.code,
+        currency,
+        startDate,
+        endDate,
+        ledgerData: merged,
+        mode: mode === 'detailed' ? 'detailed' : 'summary',
       });
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `attachment; filename="supplier-ledger-${supplier.code || supplier.id}.pdf"`);
+      return res.send(buf);
     }
-
-    for (const ret of returns) {
-      const foreign = Number(ret.foreignAmount ?? ret.grandTotal) || 0;
-      const rate = Number(ret.exchangeRate) || 1;
-      const local = Number(ret.baseAmount ?? foreign * rate) || 0;
-      entries.push({
-        date: ret.returnDate,
-        documentType: 'Purchase Return',
-        documentNumber: ret.returnNumber,
-        documentId: ret.id,
-        description: `Purchase Return #${ret.returnNumber}`,
-        currencyCode: ret.currency?.code || supplier.currency?.code || null,
-        currencySymbol: ret.currency?.symbol || supplier.currency?.symbol || null,
-        foreignAmount: foreign,
-        exchangeRate: rate,
-        localAmount: local,
-        direction: 'credit',
-      });
-    }
-
-    for (const cn of creditNotes) {
-      const local = Number(cn.amount) || 0;
-      entries.push({
-        date: cn.creditDate,
-        documentType: 'Credit Note',
-        documentNumber: cn.creditNumber,
-        documentId: cn.id,
-        description: `Supplier Credit Note #${cn.creditNumber}`,
-        currencyCode: supplier.currency?.code || null,
-        currencySymbol: supplier.currency?.symbol || null,
-        foreignAmount: local,
-        exchangeRate: 1,
-        localAmount: local,
-        direction: 'credit',
-        remainingAmount: Number(cn.remainingAmount) || 0,
-        appliedAmount: Number(cn.appliedAmount) || 0,
-      });
-    }
-
-    entries.sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
-
-    let foreignBalance = 0;
-    let localBalance = 0;
-    const ledger = entries.map((row) => {
-      if (row.direction === 'debit') {
-        foreignBalance += row.foreignAmount;
-        localBalance += row.localAmount;
-      } else {
-        foreignBalance -= row.foreignAmount;
-        localBalance -= row.localAmount;
-      }
-      return {
-        ...row,
-        foreignBalance: Math.round(foreignBalance * 10000) / 10000,
-        localBalance: Math.round(localBalance * 10000) / 10000,
-      };
-    });
 
     const orderRows = purchaseOrders.map((order) => {
       const amount =
@@ -1215,6 +1179,16 @@ const getSupplierLedger = async (req, res) => {
       accountName: expense.expenseAccount?.name || null,
     }));
 
+    const ledger = merged.lines.map((row) => ({
+      ...row,
+      currencyCode: currency,
+      foreignAmount: row.debit || row.credit || 0,
+      localAmount: row.debit || row.credit || 0,
+      direction: row.debit > 0 ? 'debit' : 'credit',
+      foreignBalance: row.runningBalance,
+      localBalance: row.runningBalance,
+    }));
+
     res.status(200).json({
       success: true,
       data: {
@@ -1236,12 +1210,14 @@ const getSupplierLedger = async (req, res) => {
           status: supplier.status,
           currency: supplier.currency,
         },
+        summary: merged.summary,
+        lines: merged.lines,
         ledger,
         purchaseOrders: orderRows,
         expenses: expenseRows,
         totals: {
-          foreignBalance,
-          localBalance,
+          foreignBalance: merged.summary.closingBalance,
+          localBalance: merged.summary.closingBalance,
           creditNotes: creditNotes.reduce((s, c) => s + (Number(c.amount) || 0), 0),
           unappliedCredit: creditNotes.reduce((s, c) => s + (Number(c.remainingAmount) || 0), 0),
           purchaseOrderCount: orderRows.length,

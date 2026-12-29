@@ -623,6 +623,7 @@ function snapshotToLedger(row) {
     method: row.method || payload.method || 'Cash',
     category: row.category || payload.category || '',
     party: row.party || payload.party || '',
+    partyId: payload.partyId || null,
     debit: row.debit,
     credit: row.credit,
     amount: row.amount,

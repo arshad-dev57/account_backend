@@ -9,6 +9,7 @@ const {
   attachOpeningReceivables,
   roundMoney,
 } = require('../../services/customerReceivableService');
+const { getPartyBalanceMap } = require('../../services/legacyPartyLedgerService');
 
 function normalizeEmail(email) {
   if (!email || typeof email !== 'string') return null;
@@ -59,7 +60,8 @@ const getCustomers = async (req, res) => {
 
     const {
       page = 1, limit = 10, search, type, status,
-      fromDate, toDate, sortBy = 'createdAt', sortOrder = 'desc'
+      fromDate, toDate, sortBy = 'createdAt', sortOrder = 'desc',
+      nonZeroOnly, balanceFilter,
     } = req.query;
 
     const allowedSort = new Set([
@@ -100,21 +102,70 @@ const getCustomers = async (req, res) => {
     const pageNum = parseInt(page, 10) || 1;
     const limitNum = parseInt(limit, 10) || 10;
     const skip = (pageNum - 1) * limitNum;
-
-    const [customers, total] = await Promise.all([
-      prisma.customer.findMany({
-        where,
-        skip,
-        take: limitNum,
-        orderBy: { [sortField]: sortOrder === 'desc' ? 'desc' : 'asc' }
-      }),
-      prisma.customer.count({ where })
-    ]);
+    const filterMode = String(balanceFilter || (nonZeroOnly === 'true' ? 'non_zero' : '')).toLowerCase();
 
     const allActive = await prisma.customer.count({
       where: { companyId, isActive: true, isDeleted: false },
     });
     const stats = { total: allActive };
+
+    let customers = [];
+    let total = 0;
+
+    if (filterMode === 'non_zero' || filterMode === 'receivable' || filterMode === 'payable') {
+      const candidates = await prisma.customer.findMany({
+        where,
+        orderBy: { [sortField]: sortOrder === 'desc' ? 'desc' : 'asc' },
+      });
+      const { customerBalances } = await getPartyBalanceMap(companyId, {
+        customerIds: candidates.map((c) => c.id),
+      });
+      const filtered = candidates
+        .map((c) => {
+          const bal = customerBalances.get(c.id) || {
+            balance: 0,
+            balanceType: 'Settled',
+            receivableBalance: 0,
+            payableBalance: 0,
+            legacyBalance: 0,
+            liveBalance: 0,
+          };
+          return { ...c, ...bal };
+        })
+        .filter((c) => {
+          if (filterMode === 'receivable') return c.balance > 0;
+          if (filterMode === 'payable') return c.balance < 0;
+          return Math.abs(c.balance) > 0;
+        });
+      total = filtered.length;
+      customers = filtered.slice(skip, skip + limitNum);
+    } else {
+      const [paged, cnt] = await Promise.all([
+        prisma.customer.findMany({
+          where,
+          skip,
+          take: limitNum,
+          orderBy: { [sortField]: sortOrder === 'desc' ? 'desc' : 'asc' }
+        }),
+        prisma.customer.count({ where })
+      ]);
+      total = cnt;
+      const { customerBalances } = await getPartyBalanceMap(companyId, {
+        customerIds: paged.map((c) => c.id),
+      });
+      customers = paged.map((c) => {
+        const bal = customerBalances.get(c.id) || {
+          balance: 0,
+          balanceType: 'Settled',
+          receivableBalance: 0,
+          payableBalance: 0,
+          legacyBalance: 0,
+          liveBalance: 0,
+        };
+        return { ...c, ...bal };
+      });
+    }
+
     const withReceivable = await attachOpeningReceivables(customers, companyId);
 
     res.status(200).json({
@@ -716,8 +767,32 @@ async function getPosCredit(req, res) {
   if (!companyId) return res.status(400).json({ success: false, message: 'Company context required' });
   try {
     const { posCustomerCredit } = require('../../services/posCustomerCredit');
-    const invoices = await posCustomerCredit(prisma, companyId);
-    return res.json({ success: true, data: { companyId, invoices } });
+    const [invoices, receipts, legacyParties] = await Promise.all([
+      posCustomerCredit(prisma, companyId),
+      prisma.pOSAccountSync.findMany({
+        where: { companyId, type: 'customer_payment' },
+        select: { clientId:true, amount:true, date:true, payload:true, voucher:true },
+      }),
+      prisma.legacyParty.findMany({
+        where: { companyId, customerId: { not: null } },
+        select: { id: true, customerId: true },
+      }),
+    ]);
+    const aggregates = legacyParties.length ? await prisma.legacyLedgerEntry.groupBy({
+      by: ['partyId'], where: { companyId, partyId: { in: legacyParties.map(p => p.id) } },
+      _sum: { debit: true, credit: true },
+    }) : [];
+    const byId = new Map(legacyParties.map(p => [p.id, p.customerId]));
+    const legacyBalances = {};
+    for (const row of aggregates) {
+      const id = byId.get(row.partyId);
+      legacyBalances[id] = Math.round(((legacyBalances[id] || 0) + Number(row._sum.debit || 0) - Number(row._sum.credit || 0)) * 100) / 100;
+    }
+    const payments = receipts.map(r => ({
+      clientId:r.clientId, customerId:r.payload?.partyId || r.payload?.customerId,
+      amount:r.amount, date:r.date, reference:r.voucher,
+    })).filter(r => r.customerId && r.amount > 0);
+    return res.json({ success: true, data: { companyId, invoices, payments, legacyBalances } });
   } catch (error) {
     console.error('POS credit lookup failed:', error.message);
     return res.status(500).json({ success: false, message: 'Could not load POS credit balances' });

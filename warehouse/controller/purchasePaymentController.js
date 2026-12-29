@@ -100,12 +100,7 @@ const makePayment = async (req, res) => {
       });
     }
 
-    if (!invoicePayments || invoicePayments.length === 0) {
-      return res.status(400).json({
-        success: false,
-        message: 'At least one invoice must be selected'
-      });
-    }
+    const allocations = Array.isArray(invoicePayments) ? invoicePayments : [];
 
     if (!amount || amount <= 0) {
       return res.status(400).json({
@@ -115,7 +110,7 @@ const makePayment = async (req, res) => {
     }
 
     // ─── Check if any invoices are already fully paid ──────
-    for (const inv of invoicePayments) {
+    for (const inv of allocations) {
       const invoice = await prisma.purchaseInvoice.findFirst({
         where: {
           id: inv.invoiceId,
@@ -213,7 +208,7 @@ const makePayment = async (req, res) => {
       bankAccountName,
       reference: reference || '',
       notes: notes || '',
-      invoicePayments,
+      invoicePayments: allocations,
       userId,
       createdBy: userId,
       companyId,

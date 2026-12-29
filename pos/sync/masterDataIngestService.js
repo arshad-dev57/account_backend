@@ -18,7 +18,7 @@
 
 const prisma = require('../../prisma/client');
 const crypto = require('crypto');
-const { ENTITY, recordChange, categoryPayload, productPayload } = require('./masterDataChangeLog');
+const { ENTITY, recordChange, categoryPayload, productPayload, deletedProductIds } = require('./masterDataChangeLog');
 
 const SYNC_STATUS = {
   PENDING: 'PENDING',
@@ -182,7 +182,7 @@ async function upsertCategories({ companyId, userId, records, takenSlugs, takenC
           isDeleted: rec.isDeleted,
           payload: categoryPayload(updated, rec.isDeleted),
         });
-        pushed.push({ syncId, cloudId: updated.id, action: 'updated' });
+        pushed.push({ syncId, cloudId: updated.id, updatedAt: updated.updatedAt, action: 'updated' });
       } else {
         let slug = rec.slug;
         if (!slug) slug = makeSlug(rec.name, takenSlugs);
@@ -274,7 +274,7 @@ async function upsertCategories({ companyId, userId, records, takenSlugs, takenC
           isDeleted: rec.isDeleted,
           payload: categoryPayload(created, rec.isDeleted),
         });
-        pushed.push({ syncId, cloudId: created.id, action: 'created' });
+        pushed.push({ syncId, cloudId: created.id, updatedAt: created.updatedAt, action: 'created' });
       }
     } catch (err) {
       console.error(`[ingest] category upsert failed sync=${syncId}:`, err.message);
@@ -314,6 +314,7 @@ function normalizeProduct(rec) {
     currentStock: toNum(rec.currentStock ?? rec.availableStock, 0),
     mainImage: str(rec.mainImage || (Array.isArray(rec.images) && rec.images[0]) || '', ''),
     isActive: toBool(rec.isActive, true),
+    reactivateFrom: str(rec.reactivateFrom, ''),
     trackInventory: toBool(rec.trackInventory, true),
     itemType: str(rec.itemType || 'READY_ITEM', 'READY_ITEM').toUpperCase(),
     showInPos: toBool(rec.showInPos, true),
@@ -483,7 +484,7 @@ async function upsertProducts({ companyId, userId, records, bySync }) {
   const existing = syncIds.length
     ? await prisma.product.findMany({
         where: { companyId, syncId: { in: syncIds } },
-        select: { id: true, syncId: true, sku: true, categoryId: true, subCategoryId: true, isActive: true },
+        select: { id: true, syncId: true, sku: true, categoryId: true, subCategoryId: true, isActive: true, updatedAt: true },
       })
     : [];
   const existingBySync = new Map(existing.filter((e) => e.syncId).map((e) => [e.syncId, e]));
@@ -493,7 +494,7 @@ async function upsertProducts({ companyId, userId, records, bySync }) {
   if (productIds.length) {
     const byId = await prisma.product.findMany({
       where: { companyId, id: { in: productIds } },
-      select: { id: true, syncId: true, sku: true, categoryId: true, subCategoryId: true, isActive: true },
+      select: { id: true, syncId: true, sku: true, categoryId: true, subCategoryId: true, isActive: true, updatedAt: true },
     });
     for (const row of byId) existingById.set(row.id, row);
   }
@@ -503,7 +504,7 @@ async function upsertProducts({ companyId, userId, records, bySync }) {
   if (skus.length) {
     const bySku = await prisma.product.findMany({
       where: { companyId, sku: { in: skus } },
-      select: { id: true, syncId: true, sku: true, categoryId: true, subCategoryId: true, isActive: true },
+      select: { id: true, syncId: true, sku: true, categoryId: true, subCategoryId: true, isActive: true, updatedAt: true },
     });
     for (const row of bySku) existingBySku.set(row.sku, row);
   }
@@ -536,13 +537,18 @@ async function upsertProducts({ companyId, userId, records, bySync }) {
 
     try {
       let prev = existingBySync.get(syncId);
-      if (prev && rec.id && prev.id !== rec.id) prev = null;
+      if (prev && rec.id && prev.id !== rec.id && !rec.id.startsWith('local-prod-')) prev = null;
       if (!prev && rec.id) prev = existingById.get(rec.id) || null;
       if (!prev && rec.sku) prev = existingBySku.get(rec.sku) || null;
-      // An offline upload must not undo a warehouse deactivation.
-      if (prev?.isActive === false && rec.isActive) {
-        failed.push({ syncId, name: rec.name, error: 'Product is inactive in the warehouse. Refresh the catalog before retrying.' });
-        continue;
+      // An active sale catalog upload must not undo a newer deactivation.
+      const reactivating = prev?.isActive === false && rec.isActive;
+      if (reactivating) {
+        const observedVersion = rec.reactivateFrom && Date.parse(rec.reactivateFrom) === +prev.updatedAt;
+        const sameProduct = rec.id === prev.id || syncId === prev.syncId;
+        if (!observedVersion || !sameProduct || (await deletedProductIds(companyId,[prev])).has(prev.id)) {
+          failed.push({ syncId, name: rec.name, error: 'Product is inactive in the warehouse. Refresh the catalog before retrying.' });
+          continue;
+        }
       }
       if (prev) {
         const data = {
@@ -584,10 +590,13 @@ async function upsertProducts({ companyId, userId, records, bySync }) {
         if (refs.subcategoryName) data.subCategoryName = refs.subcategoryName;
 
         await claimSyncId({ model: 'product', companyId, syncId, ownerId: prev.id });
-        const updated = await prisma.product.update({ where: { id: prev.id }, data });
-        existingBySync.set(syncId, { id: updated.id, syncId, sku: updated.sku });
-        existingById.set(updated.id, { id: updated.id, syncId, sku: updated.sku });
-        if (updated.sku) existingBySku.set(updated.sku, { id: updated.id, syncId, sku: updated.sku });
+        const updated = await prisma.product.update({
+          where: { id: prev.id, ...(reactivating ? { isActive: false, updatedAt: prev.updatedAt } : {}) },
+          data,
+        });
+        existingBySync.set(syncId, { id: updated.id, syncId, sku: updated.sku, isActive: updated.isActive, updatedAt: updated.updatedAt });
+        existingById.set(updated.id, { id: updated.id, syncId, sku: updated.sku, isActive: updated.isActive, updatedAt: updated.updatedAt });
+        if (updated.sku) existingBySku.set(updated.sku, { id: updated.id, syncId, sku: updated.sku, isActive: updated.isActive, updatedAt: updated.updatedAt });
         // Ensure stock rows exist (no-op when already present) so the product
         // stays visible in every location's live catalog (getProducts joins
         // through ProductStock).
@@ -599,7 +608,7 @@ async function upsertProducts({ companyId, userId, records, bySync }) {
           isDeleted: false,
           payload: productPayload(updated, categoryRow, false),
         });
-        pushed.push({ syncId, cloudId: updated.id, action: 'updated' });
+        pushed.push({ syncId, cloudId: updated.id, updatedAt: updated.updatedAt, action: 'updated' });
       } else {
         const sku = await resolveSku({ companyId, name: rec.name, rec });
         const barcodeNumber = await safeBarcodeNumber(rec.barcodeNumber, syncId);
@@ -645,9 +654,9 @@ async function upsertProducts({ companyId, userId, records, bySync }) {
         // desktop client's keepOnlyProductIds treats it as deleted locally.
         await ensureProductStockRows({ companyId, productId: created.id, currentStock: rec.currentStock, locations });
         bySync.set(syncId, { id: created.id, name: created.name, categoryId: created.categoryId });
-        existingBySync.set(syncId, { id: created.id, syncId, sku: created.sku });
-        existingById.set(created.id, { id: created.id, syncId, sku: created.sku });
-        if (created.sku) existingBySku.set(created.sku, { id: created.id, syncId, sku: created.sku });
+        existingBySync.set(syncId, { id: created.id, syncId, sku: created.sku, isActive: created.isActive, updatedAt: created.updatedAt });
+        existingById.set(created.id, { id: created.id, syncId, sku: created.sku, isActive: created.isActive, updatedAt: created.updatedAt });
+        if (created.sku) existingBySku.set(created.sku, { id: created.id, syncId, sku: created.sku, isActive: created.isActive, updatedAt: created.updatedAt });
         await record({
           companyId,
           type: ENTITY.PRODUCT,
@@ -655,7 +664,7 @@ async function upsertProducts({ companyId, userId, records, bySync }) {
           isDeleted: false,
           payload: productPayload(created, categoryRow, false),
         });
-        pushed.push({ syncId, cloudId: created.id, action: 'created' });
+        pushed.push({ syncId, cloudId: created.id, updatedAt: created.updatedAt, action: 'created' });
       }
     } catch (err) {
       console.error(`[ingest] product upsert failed sync=${syncId}:`, err.message);

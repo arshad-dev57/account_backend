@@ -455,10 +455,16 @@ const getCustomers = async (req, res) => {
 
     const filterMode = String(req.query.filter || status || '').toLowerCase();
 
-    const openingMap = await getOpeningReceivableMap(
-      companyId,
-      customers.map((customer) => customer.id)
-    );
+    const { getPartyBalanceMap } = require('../services/legacyPartyLedgerService');
+    const [openingMap, { customerBalances }] = await Promise.all([
+      getOpeningReceivableMap(
+        companyId,
+        customers.map((customer) => customer.id)
+      ),
+      getPartyBalanceMap(companyId, {
+        customerIds: customers.map((customer) => customer.id),
+      }),
+    ]);
 
     let customersWithOutstanding = customers.map(customer => {
       const customerInvoices = invoices.filter(
@@ -471,6 +477,15 @@ const getCustomers = async (req, res) => {
         0
       );
       const openingReceivable = openingMap[customer.id] || 0;
+      const partyBal = customerBalances.get(customer.id) || {
+        balance: outstandingAmount,
+        balanceType: outstandingAmount > 0 ? 'Receivable' : 'Settled',
+        receivableBalance: outstandingAmount > 0 ? outstandingAmount : 0,
+        payableBalance: 0,
+        legacyBalance: 0,
+        liveBalance: outstandingAmount,
+      };
+      const combinedOutstanding = partyBal.balance > 0 ? partyBal.balance : 0;
 
       return {
         id: customer.id,
@@ -481,7 +496,12 @@ const getCustomers = async (req, res) => {
         isActive: customer.isActive,
         totalAmount,
         paidAmount,
-        outstandingAmount,
+        outstandingAmount: Math.max(outstandingAmount, combinedOutstanding),
+        legacyBalance: partyBal.legacyBalance,
+        balance: partyBal.balance,
+        balanceType: partyBal.balanceType,
+        receivableBalance: partyBal.receivableBalance,
+        payableBalance: partyBal.payableBalance,
         openingReceivable,
         receivableAmount: openingReceivable,
         invoiceCount: customerInvoices.length,
@@ -491,18 +511,18 @@ const getCustomers = async (req, res) => {
       };
     });
 
-    // Default AR view: customers with open sales/warehouse invoices only
+    // Default AR view: customers with open sales/warehouse invoices or non-zero legacy balance
     if (filterMode === 'overdue') {
       customersWithOutstanding = customersWithOutstanding.filter((c) =>
         (c.invoices || []).some((inv) => inv.status === 'Overdue')
       );
     } else if (filterMode === 'paid') {
       customersWithOutstanding = customersWithOutstanding.filter(
-        (c) => c.outstandingAmount <= 0
+        (c) => c.outstandingAmount <= 0 && c.balance === 0
       );
     } else if (filterMode !== 'all') {
       customersWithOutstanding = customersWithOutstanding.filter(
-        (c) => c.outstandingAmount > 0
+        (c) => c.outstandingAmount > 0 || Math.abs(c.balance) > 0
       );
     }
 

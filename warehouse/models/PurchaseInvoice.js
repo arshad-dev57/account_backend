@@ -1715,8 +1715,8 @@ class PurchaseInvoiceModel {
   // CREATE MANUAL INVOICE (supplier + items picked directly, no PO / GRN)
   // Stock is received by the invoice itself (see applyPurchaseInvoiceStockIn).
   // ============================================================
-  static async createManual(data) {
-    const invoice = await prisma.$transaction(async (tx) => {
+  static async createManual(data, transaction) {
+    const create = async (tx) => {
       if (!data.supplierId) throw new Error('Supplier is required');
 
       const supplier = await tx.supplier.findFirst({
@@ -1729,7 +1729,7 @@ class PurchaseInvoiceModel {
 
       const productIds = [...new Set(rawItems.map((i) => i.productId).filter(Boolean))];
       const products = await tx.product.findMany({
-        where: { id: { in: productIds }, companyId: data.companyId },
+        where: { id: { in: productIds }, companyId: data.companyId, ...(data.posPurchase ? { isActive: true } : {}) },
       });
       const productById = new Map(products.map((p) => [p.id, p]));
 
@@ -1809,6 +1809,7 @@ class PurchaseInvoiceModel {
 
       return tx.purchaseInvoice.create({
         data: {
+          ...(data.id ? { id: data.id } : {}),
           invoiceNumber,
           invoiceType: 'Manual',
           supplierId: supplier.id,
@@ -1851,7 +1852,9 @@ class PurchaseInvoiceModel {
           baseCurrency: true,
         },
       });
-    });
+    };
+    const invoice = await (transaction ? create(transaction) : prisma.$transaction(create));
+    if (transaction && !data.saveAsDraft) return this.postInvoice(invoice.id, data.userId, transaction);
 
     // Post immediately unless the caller asked to keep it as a draft
     return await this.finalizeCreatedInvoice(invoice, data);
@@ -1869,8 +1872,8 @@ class PurchaseInvoiceModel {
     return await this.postInvoice(invoice.id, data.createdBy || data.userId);
   }
 
-  static async postInvoice(invoiceId, userId) {
-    return await prisma.$transaction(async (tx) => {
+  static async postInvoice(invoiceId, userId, transaction) {
+    const post = async (tx) => {
       const invoice = await tx.purchaseInvoice.findUnique({
         where: { id: invoiceId },
         include: {
@@ -1997,7 +2000,8 @@ class PurchaseInvoiceModel {
       });
 
       return updatedInvoice;
-    });
+    };
+    return transaction ? post(transaction) : prisma.$transaction(post);
   }
 
   // ============================================================

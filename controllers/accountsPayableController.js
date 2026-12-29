@@ -412,7 +412,7 @@ exports.getSuppliers = async (req, res) => {
     const companyId = (req.method === 'GET' || req.method === 'HEAD') ? (req.companyIdFilter ?? req.user.companyId) : req.user.companyId;
     const scopedLocation = Boolean(normalizeLocationId(locationId));
 
-    const filter = { companyId: companyId };
+    const filter = { companyId: companyId, status: { not: 'archived' } };
 
     if (search) {
       filter.OR = [
@@ -507,6 +507,11 @@ exports.getSuppliers = async (req, res) => {
 
     const filterMode = String(req.query.filter || status || '').toLowerCase();
 
+    const { getPartyBalanceMap } = require('../services/legacyPartyLedgerService');
+    const { supplierBalances } = await getPartyBalanceMap(companyId, {
+      supplierIds: suppliers.map((s) => s.id),
+    });
+
     let suppliersWithOutstanding = suppliers.map((supplier) => {
       const docs = openDocs.filter((d) => d.supplierId === supplier.id);
       const outstandingDocs = docs.filter((d) => d.outstanding > 0);
@@ -516,6 +521,15 @@ exports.getSuppliers = async (req, res) => {
         (sum, d) => sum + d.outstanding,
         0
       );
+      const partyBal = supplierBalances.get(supplier.id) || {
+        balance: -outstandingAmount,
+        balanceType: outstandingAmount > 0 ? 'Payable' : 'Settled',
+        receivableBalance: 0,
+        payableBalance: outstandingAmount,
+        legacyBalance: 0,
+        liveBalance: -outstandingAmount,
+      };
+      const combinedPayable = partyBal.balance < 0 ? Math.abs(partyBal.balance) : 0;
 
       return {
         id: supplier.id,
@@ -526,7 +540,12 @@ exports.getSuppliers = async (req, res) => {
         isActive: supplier.status !== 'inactive',
         totalAmount,
         paidAmount,
-        outstandingAmount,
+        outstandingAmount: Math.max(outstandingAmount, combinedPayable),
+        legacyBalance: partyBal.legacyBalance,
+        balance: partyBal.balance,
+        balanceType: partyBal.balanceType,
+        receivableBalance: partyBal.receivableBalance,
+        payableBalance: partyBal.payableBalance,
         billCount: outstandingDocs.length,
         invoiceCount: outstandingDocs.length,
         totalInvoices: outstandingDocs.length,
@@ -542,11 +561,11 @@ exports.getSuppliers = async (req, res) => {
       );
     } else if (filterMode === 'paid') {
       suppliersWithOutstanding = suppliersWithOutstanding.filter(
-        (s) => s.outstandingAmount <= 0
+        (s) => s.outstandingAmount <= 0 && s.balance === 0
       );
     } else if (filterMode !== 'all') {
       suppliersWithOutstanding = suppliersWithOutstanding.filter(
-        (s) => s.outstandingAmount > 0
+        (s) => s.outstandingAmount > 0 || Math.abs(s.balance) > 0
       );
     }
 
@@ -835,7 +854,7 @@ exports.getBills = async (req, res) => {
     // Default: only open purchase invoices / vendor bills (AP ledger view)
     const onlyOpen = String(openOnly ?? 'true').toLowerCase() !== 'false';
 
-    const filter = { companyId: companyId };
+    const filter = { companyId: companyId, status: { not: 'archived' } };
 
     if (supplierId) {
       const supplier = await prisma.supplier.findFirst({

@@ -2,6 +2,7 @@
     const express = require('express');
     const router = express.Router();
     const customerController = require('../controller/customerController');
+    const { getCustomerLedger } = require('../../controllers/distributorController');
     const { protect } = require("../../middleware/authMiddleware");
 
     // ─── Apply auth to all routes ──────────────────u────────────
@@ -13,6 +14,7 @@
     router.get('/search', customerController.searchCustomers);
     router.get('/next-number', customerController.getNextCustomerNumber);
     router.get('/pos-credit', customerController.getPosCredit);
+    router.get('/:id/ledger', getCustomerLedger);
     router.get('/:id', customerController.getCustomerById);
     router.get('/number/:customerNumber', customerController.getCustomerByNumber);
     router.get('/:id/orders', customerController.getCustomerOrders);

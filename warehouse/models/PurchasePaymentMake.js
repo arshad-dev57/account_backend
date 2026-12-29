@@ -121,8 +121,8 @@ class PurchasePaymentMakeModel {
   // ============================================================
   // MAKE PAYMENT AGAINST INVOICES - ✅ FIXED
   // ============================================================
-  static async makePayment(data) {
-    return await prisma.$transaction(async (tx) => {
+  static async makePayment(data, transaction) {
+    const pay = async (tx) => {
       const {
         supplierId,
         supplierName,
@@ -147,9 +147,7 @@ class PurchasePaymentMakeModel {
         throw new Error('Supplier is required');
       }
 
-      if (!invoicePayments || invoicePayments.length === 0) {
-        throw new Error('At least one invoice must be selected');
-      }
+      const allocations = Array.isArray(invoicePayments) ? invoicePayments : [];
 
       if (!companyId) {
         throw new Error('Company is required');
@@ -189,7 +187,7 @@ class PurchasePaymentMakeModel {
       let totalPaidAmount = 0;
       const validatedInvoices = [];
 
-      for (const inv of invoicePayments) {
+      for (const inv of allocations) {
         const invoice = await tx.purchaseInvoice.findFirst({
           where: {
             id: inv.invoiceId,
@@ -246,7 +244,7 @@ class PurchasePaymentMakeModel {
       }
 
       // ─── Validate Total Amount ──────────────────────────────
-      if (Math.abs(totalPaidAmount - amount) > 0.01) {
+      if (validatedInvoices.length > 0 && Math.abs(totalPaidAmount - amount) > 0.01) {
         throw new Error('Total paid amount does not match invoice amounts');
       }
 
@@ -272,16 +270,21 @@ class PurchasePaymentMakeModel {
       // Aggregate FX: invoice historical base relief vs payment base
       let totalInvoiceBaseRelief = ZERO;
       let totalPaymentBase = ZERO;
-      for (const inv of validatedInvoices) {
-        const invRate =
-          inv.invoice.exchangeRate != null ? inv.invoice.exchangeRate : 1;
-        const diff = computeExchangeDifference({
-          foreignPaid: inv.amountPaid,
-          invoiceExchangeRate: invRate,
-          paymentExchangeRate: paymentRate,
-        });
-        totalInvoiceBaseRelief = totalInvoiceBaseRelief.add(diff.invoiceBaseSlice);
-        totalPaymentBase = totalPaymentBase.add(diff.paymentBase);
+      if (validatedInvoices.length === 0) {
+        totalPaymentBase = toDecimal(amount).mul(paymentRate);
+        totalInvoiceBaseRelief = totalPaymentBase;
+      } else {
+        for (const inv of validatedInvoices) {
+          const invRate =
+            inv.invoice.exchangeRate != null ? inv.invoice.exchangeRate : 1;
+          const diff = computeExchangeDifference({
+            foreignPaid: inv.amountPaid,
+            invoiceExchangeRate: invRate,
+            paymentExchangeRate: paymentRate,
+          });
+          totalInvoiceBaseRelief = totalInvoiceBaseRelief.add(diff.invoiceBaseSlice);
+          totalPaymentBase = totalPaymentBase.add(diff.paymentBase);
+        }
       }
       const fxDiff = totalPaymentBase.sub(totalInvoiceBaseRelief);
       const totalInvoiceBaseReliefNum = toNumber(totalInvoiceBaseRelief, 4);
@@ -385,7 +388,7 @@ class PurchasePaymentMakeModel {
       const journalEntry = await tx.journalEntry.create({
         data: {
           entryNumber,
-          date: new Date(),
+          date: data.paymentDate || new Date(),
           description: `Purchase payment made to ${supplier.name} (${paymentNumber})`,
           reference: paymentNumber,
           status: 'Posted',
@@ -413,8 +416,9 @@ class PurchasePaymentMakeModel {
       // ─── Create Payment Record ───────────────────────────────
       const payment = await tx.purchasePaymentMake.create({
         data: {
+          ...(data.id ? { id: data.id } : {}),
           paymentNumber,
-          paymentDate: new Date(),
+          paymentDate: data.paymentDate || new Date(),
           supplierId: supplierId,
           supplierName: supplier.name,
           amount: amount,
@@ -434,13 +438,17 @@ class PurchasePaymentMakeModel {
           exchangeRateDate: fxPersist.exchangeRateDate,
           foreignAmount: fxPersist.foreignAmount,
           baseAmount: fxPersist.baseAmount,
-          invoicePayments: {
-            create: invoicePayments.map(inv => ({
-              invoiceId: inv.invoiceId,
-              invoiceNumber: inv.invoiceNumber,
-              amountPaid: inv.amountPaid
-            }))
-          }
+          ...(allocations.length > 0
+            ? {
+                invoicePayments: {
+                  create: allocations.map(inv => ({
+                    invoiceId: inv.invoiceId,
+                    invoiceNumber: inv.invoiceNumber,
+                    amountPaid: inv.amountPaid
+                  }))
+                }
+              }
+            : {})
         },
         include: {
           invoicePayments: {
@@ -533,7 +541,8 @@ class PurchasePaymentMakeModel {
       }
 
       return payment;
-    });
+    };
+    return transaction ? pay(transaction) : prisma.$transaction(pay);
   }
 
   // ============================================================
