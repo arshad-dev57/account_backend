@@ -10381,6 +10381,20 @@ model ExportDispatch {
   company Company @relation("ExportDispatchCompany", fields: [companyId], references: [id], onDelete: Cascade)
 
   @@unique([companyId, dispatchNumber])
+  @@index([companyId, status])
+  @@index([orderId])
+  @@index([shipmentId])
+  @@map("export_dispatches")
+}
+
+model ExportFinanceLc {
+  id                 String    @id @default(uuid())
+  companyId          String    @map("company_id")
+  lcAdviceNumber     String    @map("lc_advice_number")
+  orderId            String    @map("order_id")
+  issuingBank        String    @map("issuing_bank")
+  advisingBank       String?   @map("advising_bank")
+  applicant          String    @map("applicant")
   lcValueForeign     Decimal   @default(0) @map("lc_value_foreign") @db.Decimal(18, 4)
   lcValueBase        Decimal   @default(0) @map("lc_value_base") @db.Decimal(18, 4)
   currency           String    @default("USD")
