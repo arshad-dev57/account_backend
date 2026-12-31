@@ -14719,6 +14719,7 @@ model LegacyParty {
 }
 
 model LegacyLedgerEntry {
+  paymentDetails Json? @map("payment_details")
   id             String   @id @default(uuid())
   companyId      String   @map("company_id")
   partyId        String   @map("party_id")

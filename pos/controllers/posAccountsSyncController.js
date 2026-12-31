@@ -748,14 +748,36 @@ async function listSyncedRefs(req, res) {
       return res.status(400).json({ success: false, message: 'Company ID required' });
     }
     const since = req.query.since ? new Date(String(req.query.since)) : null;
+    const type = ['customer_payment','supplier_payment'].includes(req.query.type) ? req.query.type : null;
     const snaps = await prisma.pOSAccountSync.findMany({
       where: {
         companyId,
+        ...(type && { type }),
         ...(since && !Number.isNaN(since.getTime()) ? { updatedAt: { gte: since } } : {}),
       },
       orderBy: { date: 'desc' },
       take: 2000,
     });
+    if (type) {
+      const outgoing = type === 'supplier_payment';
+      const imported = await prisma.legacyLedgerEntry.findMany({
+        where: { companyId, type: outgoing ? 'PAYMENT_OUT' : 'PAYMENT_IN',
+          ...(since && Number.isFinite(since.getTime()) ? {createdAt:{gte:since}} : {}) },
+        select: {id:true,legacyTxnId:true,date:true,refNo:true,debit:true,credit:true,
+          description:true,paymentDetails:true,party:{select:{name:true,customerId:true,supplierId:true}}},
+        orderBy: [{date:'desc'},{legacyTxnId:'desc'}],
+      });
+      const history = imported.map(entry => {
+        const payment = entry.paymentDetails || {};
+        return { id:entry.id, clientId:entry.id, type, date:entry.date,
+          voucher:entry.refNo || String(entry.legacyTxnId), party:entry.party.name,
+          partyName:entry.party.name, partyId:outgoing ? entry.party.supplierId : entry.party.customerId,
+          amount:payment.amount ?? Number(outgoing ? entry.debit : entry.credit),
+          paymentMethod:payment.method || '', method:payment.method || '',
+          description:entry.description, syncStatus:'synced' };
+      });
+      return res.json({success:true,data:[...snaps.map(snapshotToLedger),...history]});
+    }
     if (snaps.length) {
       return res.json({ success: true, data: snaps.map(snapshotToLedger) });
     }
