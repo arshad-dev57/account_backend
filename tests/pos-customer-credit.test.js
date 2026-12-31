@@ -1,23 +1,28 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+require.cache[require.resolve('../prisma/client')] = { loaded: true, exports: {} };
 const { posCustomerCredit } = require('../services/posCustomerCredit');
+const { saleEntries } = require('../pos/controllers/partyLedger');
 
-test('POS credit uses credit tenders only and excludes cancelled and held sales', async () => {
-  const db = {pOSSale:{async findMany({where,select}) {
-    assert.equal(where.companyId,'a');
-    assert.deepEqual(where.status.in,['Completed','Returned']);
-    assert.deepEqual(where.customerId,{not:null});
-    assert.equal(select.returns.where.companyId,'a');
-    assert.deepEqual(where.payments.some,select.payments.where);
-    const methods = select.payments.where.paymentMethod.in;
-    assert.ok(methods.includes('Credit'));
-    for (const method of ['Card','Cash','Store Credit','Credit Card']) assert.ok(!methods.includes(method));
-    return [{id:'s', invoiceNumber:'102', customerId:'c', grandTotal:600,
-      payments:[{amount:110.1},{amount:80.2}], returns:[{refundedAmount:20}]}];
-  }}};
+test('POS customer balance uses the same split tenders and returns as the party ledger', async () => {
+  const sale = {
+    id: 's', customerId: 'c', invoiceNumber: '102', grandTotal: 600, items: [],
+    payments: [{ paymentMethod: 'Cash', amount: 409.70 }, { paymentMethod: 'Credit', amount: 190.30 }],
+    returns: [{ grandTotal: 20, refundedAmount: 20, refundMethod: 'On Account' }],
+  };
+  const db = { pOSSale: { async findMany({ where, select }) {
+    assert.deepEqual(where, {
+      companyId: 'a', customerId: { not: null }, status: { in: ['Completed', 'Returned'] },
+      invoiceId: null,
+    });
+    assert.equal(select.returns.where.companyId, 'a');
+    return [sale];
+  } } };
   await assert.rejects(posCustomerCredit(db, ''), /Company context/);
-  const [row] = await posCustomerCredit(db,'a');
-  assert.equal(row.charge,190.30);
-  assert.equal(row.refunded,20);
-  assert.equal(row.reference,'102');
+  const [row] = await posCustomerCredit(db, 'a');
+  assert.equal(row.charge, 190.30);
+  assert.equal(row.refunded, 20);
+  assert.equal(row.reference, '102');
+  assert.equal(Math.round((row.charge - row.refunded) * 100),
+    saleEntries([sale]).reduce((total, entry) => total + entry.debit - entry.credit, 0));
 });

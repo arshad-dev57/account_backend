@@ -202,7 +202,7 @@ const listSales = async (req, res) => {
     } = require('../../utils/accountingLocationHelper');
     const locId = normalizeLocationId(locationId);
     const filter = { companyId };
-    filter.status = status || { notIn: ['Cancelled', 'Voided'] };
+    filter.status = status && status !== 'Binned' ? status : { notIn: ['Cancelled', 'Voided', 'Binned'] };
     if (shiftId)   filter.shiftId  = shiftId;
     if (cashierId) filter.createdBy = cashierId;
     if (locId) Object.assign(filter, posSaleLocationWhere(locId));
@@ -884,12 +884,13 @@ const updateSale = async (req, res) => {
   }
 };
 
-// @desc  Delete a POS sale directly (reverses stock & journal if completed, then removes record)
+// @desc  Move a POS sale to the company bin
 // @route DELETE /api/pos/sales/:id
 const deleteSale = async (req, res) => {
   try {
+    if (!req.user.companyId) return res.status(400).json({ success: false, message: 'Select a company first' });
     const role = String(req.user.role || '').toLowerCase();
-    if (!['manager', 'admin', 'owner', 'superadmin'].includes(role)) {
+    if (!['manager', 'admin', 'owner', 'superadmin', 'company_admin'].includes(role)) {
       return res.status(403).json({ success: false, message: 'Only managers or admins can delete sales' });
     }
     const result = await POSSaleModel.deleteSale({
@@ -897,7 +898,7 @@ const deleteSale = async (req, res) => {
       companyId: req.user.companyId,
       createdBy: req.user.id,
     });
-    res.json({ success: true, message: 'Sale deleted', data: result });
+    res.json({ success: true, message: 'Sale moved to Bin', data: result });
   } catch (err) {
     const statusCode = err.message === 'Sale not found' ? 404 : 400;
     res.status(statusCode).json({ success: false, message: err.message });

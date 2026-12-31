@@ -3221,7 +3221,7 @@ model Order {
   discountTotal Float @default(0) @map("discount_total")
   grandTotal    Float @map("grand_total")
   totalWeight   Float @default(0) @map("total_weight")
-  totalItems    Int   @default(0) @map("total_items")
+  totalItems    Float @default(0) @map("total_items")
 
   paymentStatus    String    @default("Pending") @map("payment_status")
   paymentMethod    String    @default("Cash") @map("payment_method")
@@ -5333,7 +5333,7 @@ model QuotationItem {
   /// Long description / type text for letter layout
   description String  @default("") @map("description")
   unit        String  @default("Pcs")
-  quantity    Int
+  quantity    Float
   unitPrice   Float   @map("unit_price")
   discount    Float   @default(0)
   taxRate     Float   @default(0) @map("tax_rate")
@@ -14719,6 +14719,7 @@ model LegacyParty {
 }
 
 model LegacyLedgerEntry {
+  paymentDetails Json? @map("payment_details")
   id             String   @id @default(uuid())
   companyId      String   @map("company_id")
   partyId        String   @map("party_id")
@@ -14767,4 +14768,18 @@ model LegacyLedgerItem {
   @@index([companyId, legacyTxnId])
   @@index([companyId, legacyUnitId])
   @@map("legacy_ledger_items")
+}
+
+model POSBinEntry {
+  companyId String   @map("company_id")
+  kind      String
+  entityId  String   @map("entity_id")
+  label     String
+  state     Json
+  deletedAt DateTime @default(now()) @map("deleted_at")
+  purgedAt  DateTime? @map("purged_at")
+
+  @@id([companyId, kind, entityId])
+  @@index([companyId, kind, purgedAt, deletedAt])
+  @@map("pos_bin_entries")
 }

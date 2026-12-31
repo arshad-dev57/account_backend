@@ -568,14 +568,16 @@ const updateCustomerStatus = async (req, res) => {
 const getCustomerStats = async (req, res) => {
   try {
     const companyId = req.user.companyId;
-    
-    const [total, active, inactive] = await Promise.all([
+    if (!companyId) return res.status(400).json({ success: false, message: 'Select a company first' });
+
+    const [total, active, inactive, posActive] = await Promise.all([
       prisma.customer.count({ where: { companyId, isDeleted: false } }),
       prisma.customer.count({ where: { companyId, isDeleted: false, status: 'Active' } }),
-      prisma.customer.count({ where: { companyId, isDeleted: false, status: 'Inactive' } })
+      prisma.customer.count({ where: { companyId, isDeleted: false, status: 'Inactive' } }),
+      prisma.customer.count({ where: { companyId, isDeleted: false, isActive: true } })
     ]);
 
-    res.status(200).json({ success: true, data: { total, active, inactive } });
+    res.status(200).json({ success: true, data: { total, active, inactive, posActive } });
   } catch (error) {
     res.status(500).json({ success: false, message: 'Failed to fetch stats', error: error.message });
   }
@@ -767,32 +769,34 @@ async function getPosCredit(req, res) {
   if (!companyId) return res.status(400).json({ success: false, message: 'Company context required' });
   try {
     const { posCustomerCredit } = require('../../services/posCustomerCredit');
-    const [invoices, receipts, legacyParties] = await Promise.all([
+    const [invoices, activity, customers] = await Promise.all([
       posCustomerCredit(prisma, companyId),
       prisma.pOSAccountSync.findMany({
-        where: { companyId, type: 'customer_payment' },
-        select: { clientId:true, amount:true, date:true, payload:true, voucher:true },
+        where: { companyId, type: { in: ['customer_payment', 'receivable'] } },
+        select: { clientId:true, amount:true, date:true, payload:true, voucher:true, type:true, party:true },
       }),
-      prisma.legacyParty.findMany({
-        where: { companyId, customerId: { not: null } },
-        select: { id: true, customerId: true },
-      }),
+      prisma.customer.findMany({ where: { companyId }, select: { id:true, name:true } }),
     ]);
-    const aggregates = legacyParties.length ? await prisma.legacyLedgerEntry.groupBy({
-      by: ['partyId'], where: { companyId, partyId: { in: legacyParties.map(p => p.id) } },
-      _sum: { debit: true, credit: true },
-    }) : [];
-    const byId = new Map(legacyParties.map(p => [p.id, p.customerId]));
-    const legacyBalances = {};
-    for (const row of aggregates) {
-      const id = byId.get(row.partyId);
-      legacyBalances[id] = Math.round(((legacyBalances[id] || 0) + Number(row._sum.debit || 0) - Number(row._sum.credit || 0)) * 100) / 100;
+    const { customerBalances } = await getPartyBalanceMap(companyId, {
+      customerIds: customers.map(c => c.id),
+    });
+    const baseBalances = Object.fromEntries([...customerBalances].map(([id, row]) => [id, row.balance]));
+    const byName = new Map();
+    for (const customer of customers) {
+      const name = customer.name.toLowerCase();
+      byName.set(name, byName.has(name) ? null : customer.id);
     }
-    const payments = receipts.map(r => ({
-      clientId:r.clientId, customerId:r.payload?.partyId || r.payload?.customerId,
-      amount:r.amount, date:r.date, reference:r.voucher,
-    })).filter(r => r.customerId && r.amount > 0);
-    return res.json({ success: true, data: { companyId, invoices, payments, legacyBalances } });
+    const payments = [];
+    for (const r of activity) {
+      const customerId = r.payload?.partyId || r.payload?.customerId || byName.get(r.party.toLowerCase());
+      if (!customerId || !(r.amount > 0)) continue;
+      if (r.type === 'receivable') {
+        invoices.push({ customerId, createdAt:r.date, reference:r.voucher, charge:r.amount, refunded:0 });
+      } else {
+        payments.push({ clientId:r.clientId, customerId, amount:r.amount, date:r.date, reference:r.voucher });
+      }
+    }
+    return res.json({ success: true, data: { companyId, invoices, payments, baseBalances } });
   } catch (error) {
     console.error('POS credit lookup failed:', error.message);
     return res.status(500).json({ success: false, message: 'Could not load POS credit balances' });

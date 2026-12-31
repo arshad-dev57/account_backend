@@ -11,8 +11,13 @@ const empty = {findMany:async()=>[]};
 const writes = [];
 require.cache[require.resolve('../prisma/client')] = {loaded:true,exports:{
   $queryRaw:async()=>[{ok:1}],
-  category:empty, customer:empty, supplier:empty,
+  category:empty, customer:empty, supplier:{
+    ...empty,
+    findFirst:async ({where})=>where.companyId === 'a' && where.id === 'supplier-a'
+      ? {id:'supplier-a',name:'Stationery Vendor'} : null,
+  },
   location:empty,
+  pOSBinEntry:{ findUnique:async()=>null },
   posMasterSyncChange:{
     findMany:async ({where})=>where.entityId.in.includes('deleted') ? [{entityId:'deleted',isDeleted:true}] : [],
     create:async ({data})=>data,
@@ -72,4 +77,17 @@ test('status uploads deactivate and only reactivate the observed inactive versio
   assert.equal((await upload({isActive:true,reactivateFrom:inactive.updatedAt})).summary.failed,0);
   assert.equal((await records('a','products',['tea']))[0].isActive,true);
   assert.equal(writes.length,2);
+});
+
+
+test('item catalog sync persists the selected supplier and supports clearing it', async()=>{
+  const upload = supplierId => ingestMasterData({companyId:'a',userId:'operator',
+    records:{products:[{id:'tea',syncId:'local-1',name:'Tea',supplierId}]}});
+  assert.equal((await upload('supplier-a')).summary.failed,0);
+  const [linked] = await records('a','products',['tea']);
+  assert.equal(linked.supplierId,'supplier-a');
+  assert.equal(linked.supplierName,'Stationery Vendor');
+  assert.equal((await upload('another-company-supplier')).summary.failed,1);
+  assert.equal((await upload(null)).summary.failed,0);
+  assert.equal((await records('a','products',['tea']))[0].supplierId,null);
 });

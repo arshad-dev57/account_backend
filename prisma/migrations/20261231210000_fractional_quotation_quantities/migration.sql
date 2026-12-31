@@ -1,0 +1,5 @@
+BEGIN;
+SET LOCAL lock_timeout = '5s';
+ALTER TABLE "quotation_items" ALTER COLUMN "quantity" TYPE DOUBLE PRECISION;
+ALTER TABLE "orders" ALTER COLUMN "total_items" TYPE DOUBLE PRECISION;
+COMMIT;

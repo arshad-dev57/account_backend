@@ -1,7 +1,6 @@
 'use strict';
 const prisma = require('../../prisma/client');
 const { createHash } = require('node:crypto');
-const { getOpeningReceivableAmount } = require('../../services/customerReceivableService');
 const { buildMergedPartyLedger } = require('../../services/legacyPartyLedgerService');
 
 const cents = n => Math.round((Number(n) || 0) * 100);
@@ -37,38 +36,18 @@ function saleEntries(sales) {
   return rows;
 }
 
-async function purchases(companyId, supplierId) {
-  const filter = {companyId,supplierId};
-  const active = {...filter,isDeleted:false,isActive:true};
-  const valid = {not:'Cancelled'};
-  const [invoices, payments, returns, notes] = await Promise.all([
-    prisma.purchaseInvoice.findMany({where:{...active,invoiceStatus:{notIn:['Draft','Cancelled']}}}),
-    prisma.purchasePaymentMake.findMany({where:{...active,status:valid}}),
-    prisma.purchaseReturn.findMany({where:{...active,status:valid}}),
-    prisma.purchaseCreditNote.findMany({where:{...active,status:valid}}),
-  ]);
-  const base = r => cents(r.baseAmount ?? (r.foreignAmount ?? r.grandTotal ?? r.amount) * (r.exchangeRate || 1));
-  return [
-    ...invoices.map(r=>({id:'bill:'+r.id,date:r.invoiceDate,reference:r.invoiceNumber,label:'Purchase invoice',debit:0,credit:base(r)})),
-    ...payments.map(r=>({id:'paid:'+r.id,date:r.paymentDate,reference:r.paymentNumber,label:'Supplier payment',debit:base(r),credit:0})),
-    ...returns.map(r=>({id:'return:'+r.id,date:r.returnDate,reference:r.returnNumber,label:'Purchase return',debit:base(r),credit:0})),
-    ...notes.map(r=>({id:'note:'+r.id,date:r.creditDate,reference:r.creditNumber,label:'Credit note',debit:cents(r.amount),credit:0})),
-  ];
-}
-
 async function statement(companyId, kind, id) {
   const customer = kind === 'customer';
   const model = customer ? prisma.customer : prisma.supplier;
   const party = await model.findFirst({where:{companyId,id},select:{id:true,name:true,phone:true,email:true}});
   if (!party) return null;
-  const [company, opening, rows, matches, accounts] = await Promise.all([
+  const [company, rows, matches, accounts] = await Promise.all([
     prisma.company.findUnique({where:{id:companyId},select:{name:true,baseCurrency:{select:{code:true}}}}),
-    customer ? getOpeningReceivableAmount(companyId,id) : 0,
     customer ? prisma.pOSSale.findMany({
-      where:{companyId,customerId:id,status:{in:['Completed','Returned']}},
+      where:{companyId,customerId:id,invoiceId:null,status:{in:['Completed','Returned']}},
       orderBy:[{createdAt:'asc'},{id:'asc'}],
       include:{payments:true,returns:{where:{companyId}},items:true},
-    }).then(saleEntries) : purchases(companyId,id),
+    }).then(saleEntries) : [],
     model.count({where:{companyId,name:{equals:party.name,mode:'insensitive'}}}),
     prisma.pOSAccountSync.findMany({where:{companyId,type:{in:customer ? ['customer_payment','receivable'] : ['supplier_payment','payable']},
       OR:[{payload:{path:['partyId'],equals:id}},{payload:{path:[kind+'Id'],equals:id}},
@@ -85,7 +64,7 @@ async function statement(companyId, kind, id) {
       debit:debit?amount:0,credit:debit?0:amount, saleEntryId: customer && payment ? r.payload?.saleEntryId : undefined});
   }
   rows.sort((a,b)=>new Date(a.date)-new Date(b.date));
-  return {kind,party,company:company.name,currency:company.baseCurrency?.code || 'PKR',opening:cents(opening),rows};
+  return {kind,party,company:company.name,currency:company.baseCurrency?.code || 'PKR',opening:0,rows};
 }
 
 async function getLedger(req,res,next) {
@@ -102,12 +81,12 @@ async function getLedger(req,res,next) {
       supplierId: kind === 'supplier' ? id : null,
       includeItems: true,
     });
-    if (merged?.legacyParty) {
-      const dues = await prisma.$queryRaw`SELECT id, snapshot_due_cents AS due
+    if (merged) {
+      const dues = merged.legacyParty ? await prisma.$queryRaw`SELECT id, snapshot_due_cents AS due
         FROM legacy_ledger_entries WHERE company_id = ${req.user.companyId}
-        AND party_id = ${merged.legacyParty.id} AND snapshot_due_cents IS NOT NULL`;
+        AND party_id = ${merged.legacyParty.id} AND snapshot_due_cents IS NOT NULL` : [];
       const dueById = new Map(dues.map(row => [row.id, row.due]));
-      const historical = merged.lines.filter((r) => r.source === 'legacy').map((r) => ({
+      const historical = merged.lines.map((r) => ({
         id: r.id,
         date: r.date,
         label: r.description || r.type,

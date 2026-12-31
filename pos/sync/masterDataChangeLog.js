@@ -109,6 +109,7 @@ function productPayload(product, categoryRow, isDeleted = false) {
             isBase: Boolean(u.isBase),
             allowPurchase: u.allowPurchase !== false,
             allowSale: u.allowSale !== false,
+            isActive: u.isActive !== false,
             isDefaultSale: Boolean(u.isDefaultSale),
             isDefaultPurchase: Boolean(u.isDefaultPurchase),
             barcode: u.barcode || null,

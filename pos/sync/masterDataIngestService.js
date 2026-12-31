@@ -305,6 +305,8 @@ function normalizeProduct(rec) {
     // no syncId in the cloud (legacy categories/subcategories).
     categoryName: str(rec.categoryName || rec.category, '').trim(),
     subcategoryName: str(rec.subcategoryName || rec.subCategoryName || rec.subCategory, '').trim(),
+    supplierId: Object.hasOwn(rec, 'supplierId') ? str(rec.supplierId, '').trim() : undefined,
+    supplierName: str(rec.supplierName, '').trim(),
     sellingPrice: toNum(rec.sellingPrice ?? rec.price, 0),
     wholesalePrice: toNum(rec.wholesalePrice ?? rec.wholesale_price, 0),
     minWholesaleQty: toNum(rec.minWholesaleQty ?? rec.min_wholesale_qty ?? rec.wholesaleMinQty, 0),
@@ -334,12 +336,12 @@ function normalizeProduct(rec) {
  * sync run and therefore is not part of the current push payload.
  * Results are cached into `bySync` so later records reuse them.
  */
-async function resolveCategoryBySyncId(syncId, bySync) {
+async function resolveCategoryBySyncId(syncId, bySync, companyId) {
   if (!syncId) return null;
   const inFlight = bySync.get(syncId);
   if (inFlight) return inFlight;
   const row = await prisma.category.findFirst({
-    where: { syncId, isDeleted: false },
+    where: { companyId, isDeleted: false, OR: [{ syncId }, { id: syncId }] },
     select: { id: true, name: true, parentId: true, parentName: true, level: true, path: true },
   });
   if (!row) return null;
@@ -366,8 +368,8 @@ async function resolveCategoryByName(name, level, companyId) {
 
 async function resolveProductCategory({ rec, bySync, companyId }) {
   const result = { categoryId: null, subCategoryId: null, categoryName: null, subcategoryName: null };
-  let sub = rec.subcategorySyncId ? await resolveCategoryBySyncId(rec.subcategorySyncId, bySync) : null;
-  let cat = rec.categorySyncId ? await resolveCategoryBySyncId(rec.categorySyncId, bySync) : null;
+  let sub = rec.subcategorySyncId ? await resolveCategoryBySyncId(rec.subcategorySyncId, bySync, companyId) : null;
+  let cat = rec.categorySyncId ? await resolveCategoryBySyncId(rec.categorySyncId, bySync, companyId) : null;
 
   // Fallback: resolve parents by NAME when the desktop could not supply a
   // syncId (parents created before the bidirectional sync system exist in the
@@ -540,6 +542,13 @@ async function upsertProducts({ companyId, userId, records, bySync }) {
       if (prev && rec.id && prev.id !== rec.id && !rec.id.startsWith('local-prod-')) prev = null;
       if (!prev && rec.id) prev = existingById.get(rec.id) || null;
       if (!prev && rec.sku) prev = existingBySku.get(rec.sku) || null;
+      if (prev && await prisma.pOSBinEntry.findUnique({
+        where: { companyId_kind_entityId: { companyId, kind: 'items', entityId: prev.id } },
+        select: { entityId: true },
+      })) {
+        failed.push({ syncId, name: rec.name, error: 'Item was moved to Bin. Refresh the catalog before editing.' });
+        continue;
+      }
       // An active sale catalog upload must not undo a newer deactivation.
       const reactivating = prev?.isActive === false && rec.isActive;
       if (reactivating) {
@@ -550,9 +559,34 @@ async function upsertProducts({ companyId, userId, records, bySync }) {
           continue;
         }
       }
+      let supplierFields = {};
+      if (rec.supplierId !== undefined) {
+        if (!rec.supplierId) {
+          supplierFields = { supplierId: null, supplierName: null };
+        } else {
+          const supplier = await prisma.supplier.findFirst({
+            where: { id: rec.supplierId, companyId, isDeleted: false },
+            select: { id: true, name: true },
+          });
+          const local = !supplier && rec.supplierId.startsWith('local-sup') && rec.supplierName
+            ? await prisma.supplier.findMany({
+              where: { companyId, isDeleted: false, name: { equals: rec.supplierName, mode: 'insensitive' } },
+              select: { id: true, name: true }, take: 2,
+            }) : [];
+          const matched = supplier || (local.length === 1 ? local[0] : null);
+          if (!matched) {
+            failed.push({ syncId, name: rec.name, error: 'Sync or select the item supplier before uploading.' });
+            continue;
+          }
+          supplierFields = { supplierId: matched.id, supplierName: matched.name };
+        }
+      }
+
       if (prev) {
         const data = {
+          ...supplierFields,
           isActive: rec.isActive,
+          status: rec.isActive ? 'Active' : 'Inactive',
           sellingPrice: rec.sellingPrice,
           wholesalePrice: rec.wholesalePrice,
           minWholesaleQty: rec.minWholesaleQty,
@@ -591,7 +625,7 @@ async function upsertProducts({ companyId, userId, records, bySync }) {
 
         await claimSyncId({ model: 'product', companyId, syncId, ownerId: prev.id });
         const updated = await prisma.product.update({
-          where: { id: prev.id, ...(reactivating ? { isActive: false, updatedAt: prev.updatedAt } : {}) },
+          where: { id: prev.id, updatedAt: prev.updatedAt },
           data,
         });
         existingBySync.set(syncId, { id: updated.id, syncId, sku: updated.sku, isActive: updated.isActive, updatedAt: updated.updatedAt });
@@ -619,6 +653,7 @@ async function upsertProducts({ companyId, userId, records, bySync }) {
             sku,
             barcodeNumber,
             description: rec.description,
+            ...supplierFields,
             categoryId: refs.categoryId,
             categoryName: refs.categoryName,
             subCategoryId: refs.subCategoryId,
@@ -641,6 +676,7 @@ async function upsertProducts({ companyId, userId, records, bySync }) {
             purchaseConversionFactor: rec.purchaseConversionFactor || 1,
             allowFractionalQty: Boolean(rec.allowFractionalQty),
             isActive: rec.isActive,
+            status: rec.isActive ? 'Active' : 'Inactive',
             createdBy: userId,
             updatedBy: userId,
             companyId,

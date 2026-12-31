@@ -201,6 +201,11 @@ class POSSaleModel {
     const linkedRestaurantOrderId = restaurantOrderId || orderId || null;
 
     if (id && !revision) {
+      const removed = await (existingTx || prisma).pOSBinEntry.findUnique({
+        where: { companyId_kind_entityId: { companyId, kind: 'sales', entityId: id } },
+      });
+      if (removed) throw new Error('This sale was moved to Bin.');
+
       const existing = await (existingTx || prisma).pOSSale.findFirst({
         where: { id, companyId },
         include: { items: true, payments: true },
@@ -692,6 +697,7 @@ class POSSaleModel {
         include: { items: true }
       });
       if (!originalSale) throw new Error('Original POS sale not found');
+      if (originalSale.status === 'Binned') throw new Error('Restore the sale from Bin before returning it');
       if (originalSale.status === 'Returned') throw new Error('Sale is already fully returned');
       const isStoreCredit = String(refundMethod || '').toLowerCase().includes('store credit');
       if (isStoreCredit && !originalSale.customerId) {
@@ -834,7 +840,7 @@ class POSSaleModel {
 
       return { posReturn, journalEntry };
     };
-    return existingTx ? run(existingTx) : prisma.$transaction(run);
+    return existingTx ? run(existingTx) : prisma.$transaction(run, { isolationLevel: 'Serializable' });
   }
   static async voidSale({ saleId, companyId, createdBy, reason }, existingTx, reversalLines = null) {
     const run = async (tx) => {
@@ -1004,43 +1010,67 @@ class POSSaleModel {
 
   static async deleteSale({ saleId, companyId, createdBy }) {
     return prisma.$transaction(async (tx) => {
+      const key = { companyId, kind: 'sales', entityId: saleId };
+      const existing = await tx.pOSBinEntry.findUnique({ where: { companyId_kind_entityId: key } });
+      if (existing) return { id: saleId, invoiceNumber: existing.label };
       const sale = await tx.pOSSale.findFirst({
         where: { id: saleId, companyId },
-        include: { items: true, payments: true, returns: { select: { id: true } } }
+        include: { items: { include: { product: true } }, returns: true, journalEntry: { include: { lines: true } } },
       });
       if (!sale) throw new Error('Sale not found');
-      if (sale.invoiceId) {
-        throw new Error('Sale already converted to invoice — delete the invoice instead');
+      if (sale.invoiceId || sale.returns.length || sale.orderId || await tx.restaurantOrder.findFirst({ where: { companyId, posSaleId: saleId } })) {
+        throw new Error('Resolve the linked invoice, return or restaurant order before moving this sale to Bin.');
       }
-      if (sale.returns && sale.returns.length > 0) {
-        throw new Error('Cannot delete a sale that has returns');
-      }
-
       if (sale.status === 'Completed') {
-        await POSSaleModel.voidSale(
-          { saleId, companyId, createdBy, reason: 'Deleted by user' },
-          tx
-        );
-      }
-
-      await tx.restaurantOrder.updateMany({
-        where: { posSaleId: saleId },
-        data: { posSaleId: null }
-      });
-
-      await tx.pOSSale.delete({ where: { id: saleId } });
-
-      await tx.pOSAuditLog.create({
-        data: {
-          action: 'Delete',
-          details: `Deleted POS sale ${sale.invoiceNumber}`,
-          companyId,
-          createdBy
+        const { normalizeItemType } = require('../services/recipeStockService');
+        if (sale.items.some(item => item.batchNumber || item.product?.isBatchManaged ||
+            item.product?.isExpiryManaged || normalizeItemType(item.product?.itemType) === 'MENU_ITEM')) {
+          throw new Error('This sale uses batch or recipe stock and requires a stock-aware correction.');
         }
+        await POSSaleModel.voidSale({ saleId, companyId, createdBy, reason: 'Moved to Bin' },
+          tx, sale.journalEntry?.lines?.length ? sale.journalEntry.lines : null);
+      }
+      await tx.pOSSale.update({ where: { id: saleId }, data: { status: 'Binned', notes: sale.notes } });
+      await tx.pOSBinEntry.create({
+        data: { ...key, label: sale.invoiceNumber, state: { status: sale.status } },
       });
+      return { id: saleId, invoiceNumber: sale.invoiceNumber, status: sale.status };
+    }, { isolationLevel: 'Serializable', timeout: 30000 });
+  }
 
-      return { id: saleId, invoiceNumber: sale.invoiceNumber };
+  static async restoreBinnedSale(tx, entry, createdBy) {
+    const sale = await tx.pOSSale.findFirst({
+      where: { id: entry.entityId, companyId: entry.companyId, status: 'Binned' },
+      include: { items: true, payments: true },
     });
+    if (!sale) throw new Error('Sale not found');
+    if (entry.state.status !== 'Completed') {
+      return tx.pOSSale.update({ where: { id: sale.id }, data: { status: entry.state.status } });
+    }
+    const restored = await POSSaleModel.completeSale({
+      ...sale,
+      createdBy,
+      items: sale.items.map(item => ({ ...item, discountPct: item.discount })),
+      additionalCharges: sale.deviceInfo?.additionalCharges,
+      invoiceDetails: sale.deviceInfo?.invoiceDetails,
+      allowMissingSalesAgent: true,
+    }, tx, sale);
+    const fields = ['subtotal', 'grandTotal', 'taxTotal', 'changeAmount', 'paidAmount'];
+    const lineKey = item => JSON.stringify([
+      item.productId, item.productName, item.quantity, item.baseQuantity,
+      item.unitPrice, item.discount, item.taxRate, item.taxAmount, item.lineTotal,
+    ]);
+    const oldLines = sale.items.map(lineKey).sort();
+    const newLines = restored.sale.items.map(lineKey).sort();
+    if (fields.some(field => Math.abs(restored.sale[field] - sale[field]) > 0.001) ||
+        JSON.stringify(oldLines) !== JSON.stringify(newLines)) {
+      throw new Error('Current item or tax settings would change the original invoice.');
+    }
+    return tx.pOSSale.update({ where: { id: sale.id }, data: {
+      fiscalYearId: sale.fiscalYearId, deviceInfo: sale.deviceInfo ?? undefined,
+      salesPersonId: sale.salesPersonId, salesPerson: sale.salesPerson,
+      commissionPercent: sale.commissionPercent, commissionAmount: sale.commissionAmount,
+    } });
   }
 
   static async batchSync(transactions, companyId, createdBy) {
@@ -1143,7 +1173,15 @@ class POSSaleModel {
           });
           continue;
         }
-        const existing = await prisma.pOSSale.findFirst({ where: { id: tx.id, companyId } });
+        const removed = tx.id && await prisma.pOSBinEntry.findUnique({
+          where: { companyId_kind_entityId: { companyId, kind: 'sales', entityId: tx.id } },
+          select: { entityId: true },
+        });
+        if (removed) {
+          results.push({ id: tx.id, status: 'skipped', reason: 'Sale moved to Bin' });
+          continue;
+        }
+        const existing = tx.id && await prisma.pOSSale.findFirst({ where: { id: tx.id, companyId } });
         if (existing) {
           results.push({ id: tx.id, status: 'skipped', reason: 'Already synced' });
           continue;
@@ -1237,7 +1275,7 @@ class POSSaleModel {
   }
   static async findByInvoice(invoiceNumber, companyId) {
     return prisma.pOSSale.findFirst({
-      where: { invoiceNumber: String(invoiceNumber).trim(), companyId },
+      where: { invoiceNumber: String(invoiceNumber).trim(), companyId, status: { not: 'Binned' } },
       include: {
         items: { include: { product: { select: { id: true, name: true, sku: true, sellingPrice: true, mainImage: true } } } },
         payments: true,
@@ -1251,7 +1289,7 @@ class POSSaleModel {
 
   static async findById(id, companyId) {
     return prisma.pOSSale.findFirst({
-      where: { id, companyId },
+      where: { id, companyId, status: { not: 'Binned' } },
       include: {
         items: { include: { product: { select: { id: true, name: true, sku: true, sellingPrice: true, mainImage: true } } } },
         payments: true,

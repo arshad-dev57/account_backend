@@ -581,7 +581,7 @@ function normalizeAccountRecord(rec) {
   return { originalType, record: next };
 }
 
-async function saveAccountSnapshot(companyId, userId, rec, originalType, cloudId) {
+async function saveAccountSnapshot(companyId, userId, rec, originalType, cloudId, db = prisma) {
   const clientId = ledgerClientId(rec);
   if (!clientId) return;
   const debit = money(rec.debit);
@@ -603,7 +603,7 @@ async function saveAccountSnapshot(companyId, userId, rec, originalType, cloudId
     journalEntryId: cloudId || null,
     createdBy: userId,
   };
-  await prisma.pOSAccountSync.upsert({
+  await db.pOSAccountSync.upsert({
     where: { companyId_clientId: { companyId, clientId } },
     create: { clientId, companyId, ...data },
     update: data,
@@ -624,6 +624,10 @@ function snapshotToLedger(row) {
     category: row.category || payload.category || '',
     party: row.party || payload.party || '',
     partyId: payload.partyId || null,
+    partyName: row.party,
+    paymentMethod: row.method,
+    transactionDate: row.date,
+    updatedAt: row.updatedAt,
     debit: row.debit,
     credit: row.credit,
     amount: row.amount,
@@ -658,6 +662,36 @@ async function syncAccounts(req, res) {
     for (const raw of records) {
       const clientId = ledgerClientId(raw);
       try {
+        const partyType = String(raw.type || '').toLowerCase();
+        if (['customer_payment', 'supplier_payment'].includes(partyType) && clientId) {
+          if (!req.user.companyId) throw new Error('Select a company before saving a payment');
+          const kind = partyType === 'customer_payment' ? 'customer' : 'supplier';
+          const partyId = raw.partyId || raw[kind + 'Id'];
+          const { record } = normalizeAccountRecord(raw);
+          const result = await prisma.$transaction(async tx => {
+            await tx.$queryRaw`SELECT 1 FROM pg_advisory_xact_lock(hashtext(${companyId}), hashtext(${clientId}))`;
+            const existing = await tx.pOSAccountSync.findUnique({
+              where: { companyId_clientId: { companyId, clientId } },
+            });
+            if (existing) {
+              const existingParty = existing.payload?.partyId || existing.payload?.[kind + 'Id'];
+              if (existing.type !== partyType || existing.amount !== record.amount || existingParty !== partyId) {
+                throw new Error('This payment reference has already been used for a different payment');
+              }
+              return { status: 'skipped', cloudId: existing.journalEntryId };
+            }
+            if (partyId && !await tx[kind].findFirst({ where: { id: partyId, companyId } })) {
+              throw new Error('Party not found in this company');
+            }
+            const posted = await syncOneRecord(tx, companyId, userId, record);
+            if (['success', 'skipped'].includes(posted.status)) {
+              await saveAccountSnapshot(companyId, userId, { ...raw, clientId }, partyType, posted.cloudId, tx);
+            }
+            return posted;
+          });
+          results.push({ ...result, clientId });
+          continue;
+        }
         const existingSnap = clientId
           ? await prisma.pOSAccountSync.findUnique({
               where: { companyId_clientId: { companyId, clientId } },
@@ -748,14 +782,37 @@ async function listSyncedRefs(req, res) {
       return res.status(400).json({ success: false, message: 'Company ID required' });
     }
     const since = req.query.since ? new Date(String(req.query.since)) : null;
+    const type = ['customer_payment', 'supplier_payment'].includes(req.query.type)
+      ? req.query.type : null;
     const snaps = await prisma.pOSAccountSync.findMany({
       where: {
         companyId,
+        ...(type && { type }),
         ...(since && !Number.isNaN(since.getTime()) ? { updatedAt: { gte: since } } : {}),
       },
       orderBy: { date: 'desc' },
       take: 2000,
     });
+    if (type) {
+      const outgoing = type === 'supplier_payment';
+      const imported = await prisma.legacyLedgerEntry.findMany({
+        where: { companyId, type: outgoing ? 'PAYMENT_OUT' : 'PAYMENT_IN',
+          ...(since && Number.isFinite(since.getTime()) ? {createdAt:{gte:since}} : {}) },
+        select: {id:true,legacyTxnId:true,date:true,refNo:true,debit:true,credit:true,
+          description:true,paymentDetails:true,party:{select:{name:true,customerId:true,supplierId:true}}},
+        orderBy: [{date:'desc'},{legacyTxnId:'desc'}],
+      });
+      const history = imported.map(entry => {
+        const payment = entry.paymentDetails || {};
+        return { id:entry.id, clientId:entry.id, type, date:entry.date,
+          voucher:entry.refNo || String(entry.legacyTxnId), party:entry.party.name,
+          partyName:entry.party.name, partyId:outgoing ? entry.party.supplierId : entry.party.customerId,
+          amount:payment.amount ?? Number(outgoing ? entry.debit : entry.credit),
+          paymentMethod:payment.method || '', method:payment.method || '',
+          description:entry.description, syncStatus:'synced' };
+      });
+      return res.json({success:true,data:[...snaps.map(snapshotToLedger),...history]});
+    }
     if (snaps.length) {
       return res.json({ success: true, data: snaps.map(snapshotToLedger) });
     }
