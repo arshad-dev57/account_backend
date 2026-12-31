@@ -73,6 +73,7 @@ const getCustomers = async (req, res) => {
       'totalOrders',
       'status',
       'customerType',
+      'loyaltyPoints', 'lastOrderDate',
     ]);
     const sortField = allowedSort.has(String(sortBy)) ? String(sortBy) : 'createdAt';
 
@@ -86,9 +87,16 @@ const getCustomers = async (req, res) => {
         { companyName: { contains: search, mode: 'insensitive' } },
         { customerNumber: { contains: search, mode: 'insensitive' } }
       ];
+      if (/^[+\d\s()-]+$/.test(search) && search.replace(/\D/g,'').length >= 3) {
+        const digits = search.replace(/\D/g,'');
+        const phones = await prisma.$queryRaw`SELECT id FROM customers WHERE company_id=${companyId}
+          AND regexp_replace(phone,'[^0-9]','','g') LIKE ${'%'+digits+'%'}`;
+        where.OR.push({id:{in:phones.map(p=>p.id)}});
+      }
     }
     if (type && type !== 'all') where.customerType = type;
     if (status && status !== 'all') where.status = status;
+    if (req.query.pointsOnly === 'true') where.loyaltyPoints = { gt: 0 };
     if (fromDate || toDate) {
       where.createdAt = {};
       if (fromDate) where.createdAt.gte = new Date(fromDate);
@@ -112,10 +120,10 @@ const getCustomers = async (req, res) => {
     let customers = [];
     let total = 0;
 
-    if (filterMode === 'non_zero' || filterMode === 'receivable' || filterMode === 'payable') {
+    if (filterMode === 'non_zero' || filterMode === 'receivable' || filterMode === 'payable' || sortBy === 'balance') {
       const candidates = await prisma.customer.findMany({
         where,
-        orderBy: { [sortField]: sortOrder === 'desc' ? 'desc' : 'asc' },
+        orderBy: [{ [sortField]: sortOrder === 'desc' ? 'desc' : 'asc' }, {id:'asc'}],
       });
       const { customerBalances } = await getPartyBalanceMap(companyId, {
         customerIds: candidates.map((c) => c.id),
@@ -135,8 +143,9 @@ const getCustomers = async (req, res) => {
         .filter((c) => {
           if (filterMode === 'receivable') return c.balance > 0;
           if (filterMode === 'payable') return c.balance < 0;
-          return Math.abs(c.balance) > 0;
+          return filterMode !== 'non_zero' || Math.abs(c.balance) > 0;
         });
+      if (sortBy === 'balance') filtered.sort((a,b)=>(sortOrder==='asc'?1:-1)*(a.balance-b.balance) || a.id.localeCompare(b.id));
       total = filtered.length;
       customers = filtered.slice(skip, skip + limitNum);
     } else {
@@ -145,7 +154,7 @@ const getCustomers = async (req, res) => {
           where,
           skip,
           take: limitNum,
-          orderBy: { [sortField]: sortOrder === 'desc' ? 'desc' : 'asc' }
+          orderBy: [{ [sortField]: sortOrder === 'desc' ? 'desc' : 'asc' }, {id:'asc'}]
         }),
         prisma.customer.count({ where })
       ]);

@@ -1,7 +1,22 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 require.cache[require.resolve('../prisma/client')] = {loaded:true,exports:{}};
-const {saleEntries} = require('../pos/controllers/partyLedger');
+const {saleEntries, statementPage} = require('../pos/controllers/partyLedger');
+test('20-row ledger pages keep balances and allocations across page and search boundaries', () => {
+  const rows=Array.from({length:22},(_,i)=>({id:`sale:${i}`,date:new Date(2026,0,i+1),
+    label:i%2?'other':'match',debit:100,credit:0,outstanding:100}));
+  rows.push({id:'payment',date:new Date(2026,1,1),saleEntryId:'sale:0',credit:60,debit:0});
+  const data={kind:'customer',opening:50,rows};
+  const first=statementPage(data,{page:1}),second=statementPage(data,{page:2});
+  assert.equal(first.rows.length,20);
+  assert.deepEqual(second.rows.map(r=>r.id),['sale:0','sale:1','sale:2']);
+  assert.equal(first.rows[0].balance,450);
+  assert.equal(second.rows[0].outstanding,40);
+  assert.deepEqual(first.summary,second.summary);
+  const searched=statementPage(data,{page:1,search:'match'});
+  assert.equal(searched.rows[1].balance,350);
+  assert.equal(searched.summary.closing,2190);
+});
 const sale = {id:'s',invoiceNumber:'POS-1',grandTotal:100,paidAmount:100,changeAmount:0,
   items:[{productName:'Paper',quantity:1,lineTotal:100}],payments:[],returns:[]};
 function balance(rows) {return rows.reduce((n,r)=>n+r.debit-r.credit,0);}

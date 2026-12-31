@@ -247,6 +247,7 @@ async function buildMergedPartyLedger({
   startDate = null,
   endDate = null,
   includeItems = true,
+  includeLegacyItems = includeItems,
 }) {
   const start = dayStart(startDate);
   const end = dayEnd(endDate);
@@ -274,7 +275,7 @@ async function buildMergedPartyLedger({
     const legacyEntries = await prisma.legacyLedgerEntry.findMany({
       where: { companyId, partyId: legacyParty.id },
       orderBy: [{ date: 'asc' }, { legacyTxnId: 'asc' }],
-      include: includeItems
+      include: includeLegacyItems
         ? {
             items: {
               orderBy: { legacyLineId: 'asc' },
@@ -783,4 +784,3 @@ module.exports = {
   generateLedgerExcel,
   generateLedgerPdf,
 };
-

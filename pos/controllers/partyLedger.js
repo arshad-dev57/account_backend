@@ -67,19 +67,54 @@ async function statement(companyId, kind, id) {
   return {kind,party,company:company.name,currency:company.baseCurrency?.code || 'PKR',opening:0,rows};
 }
 
+// Compute balances and allocations before filtering or slicing: payments on a
+// different page still settle their invoice. Return chronological rows per page.
+function statementPage(data, {page, search, from, until}) {
+  const sign = data.kind === 'customer' ? 1 : -1;
+  let balance = data.opening, opening = balance, debit = 0, credit = 0;
+  const allocated = new Map(), matches = [];
+  const needle = String(search || '').trim().toLowerCase();
+  for (const r of data.rows) {
+    if (r.saleEntryId) allocated.set(r.saleEntryId,(allocated.get(r.saleEntryId)||0)+r.credit);
+  }
+  for (const r of data.rows) {
+    balance += sign*(r.debit-r.credit);
+    const time = +new Date(r.date);
+    if (from && time < Date.parse(from)) { opening = balance; continue; }
+    if (until && time >= Date.parse(until)) continue;
+    debit += r.debit; credit += r.credit;
+    if (needle && ![r.type,r.label,r.reference,...(r.items||[]).map(i=>i.name)].join(' ').toLowerCase().includes(needle)) continue;
+    matches.push({...r,balance,...(r.outstanding == null ? {} : {
+      outstanding:Math.max(0,r.outstanding-(allocated.get(r.id)||0)),
+    })});
+  }
+  const total = matches.length, pages = Math.max(1,Math.ceil(total/20));
+  page = Math.min(Number(page),pages);
+  const end = total-(page-1)*20;
+  return {...data,rows:matches.slice(Math.max(0,end-20),end),
+    summary:{opening,debit,credit,closing:opening+sign*(debit-credit)},
+    pagination:{page,pages,total,limit:20,hasNext:page<pages}};
+}
+
 async function getLedger(req,res,next) {
   const {kind,id} = req.params;
   if (!req.user?.companyId || !['customer','supplier'].includes(kind)) return res.status(400).json({success:false,message:'Invalid party'});
   try {
+    if (req.query.page !== undefined && (!Number.isSafeInteger(Number(req.query.page)) || Number(req.query.page)<1 ||
+        [req.query.from,req.query.until].some(v=>v && !Number.isFinite(Date.parse(v))))) {
+      return res.status(400).json({success:false,message:'Invalid ledger page or period'});
+    }
     const data = await statement(req.user.companyId,kind,id);
     if (!data) return res.status(404).json({success:false,message:'Party not found. Sync the party first.'});
     // The mobile POS ledger must include imported historical Vyapar/legacy rows.
     // Keep the response shape used by the Flutter client (amounts are minor units).
+    const deferLegacyItems = req.query.page !== undefined && !String(req.query.search || '').trim();
     const merged = await buildMergedPartyLedger({
       companyId: req.user.companyId,
       customerId: kind === 'customer' ? id : null,
       supplierId: kind === 'supplier' ? id : null,
       includeItems: true,
+      includeLegacyItems: !deferLegacyItems,
     });
     if (merged) {
       const dues = merged.legacyParty ? await prisma.$queryRaw`SELECT id, snapshot_due_cents AS due
@@ -102,8 +137,21 @@ async function getLedger(req,res,next) {
       }));
       data.rows = [...data.rows, ...historical].sort((a, b) => new Date(a.date) - new Date(b.date));
     }
+    if (req.query.page !== undefined) {
+      const result=statementPage(data,req.query);
+      if (deferLegacyItems && merged?.legacyParty && result.rows.length) {
+        const byId=new Map(result.rows.map(r=>[r.id,r]));
+        const items=await prisma.legacyLedgerItem.findMany({
+          where:{companyId:req.user.companyId,entryId:{in:[...byId.keys()]}},orderBy:{legacyLineId:'asc'},
+        });
+        for (const i of items) byId.get(i.entryId).items.push({
+          name:i.itemName,qty:Number(i.quantity),unit:i.unitName || '',amount:cents(i.lineTotal),rate:cents(i.unitPrice),
+        });
+      }
+      return res.json({success:true,data:result});
+    }
     const version = createHash('sha256').update(JSON.stringify(data)).digest('hex');
     res.json({success:true,data:req.query.version === version ? {unchanged:true,version} : {...data,version}});
   } catch (err) { next(err); }
 }
-module.exports = { getLedger, saleEntries, statement };
+module.exports = { getLedger, saleEntries, statement, statementPage };
