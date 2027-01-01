@@ -14783,3 +14783,19 @@ model POSBinEntry {
   @@index([companyId, kind, purgedAt, deletedAt])
   @@map("pos_bin_entries")
 }
+
+model POSEstimate {
+  id            String   @id @default(uuid())
+  companyId     String
+  createdBy     String
+  requestId     String
+  serial        Int      @unique @default(autoincrement())
+  document      Json
+  saleId        String?  @unique
+  invoiceNumber String?
+  createdAt     DateTime @default(now())
+
+  @@unique([companyId, requestId])
+  @@index([companyId, serial])
+  @@map("pos_estimates")
+}

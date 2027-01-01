@@ -2,6 +2,7 @@
 const prisma = require('../../prisma/client');
 const { createHash } = require('node:crypto');
 const { buildMergedPartyLedger } = require('../../services/legacyPartyLedgerService');
+const { accountPartyId, accountAmounts } = require('../../services/posLedgerBalances');
 
 const cents = n => Math.round((Number(n) || 0) * 100);
 const credit = method => /^(credit|on account|credit to account)$/i.test(String(method).trim());
@@ -54,14 +55,11 @@ async function statement(companyId, kind, id) {
         {party:{equals:party.name,mode:'insensitive'}}]},orderBy:[{date:'asc'},{id:'asc'}]}),
   ]);
   for (const r of accounts) {
-    const key = r.payload?.partyId || r.payload?.[kind+'Id'];
-    if (key ? key !== id : matches !== 1 || !party.name.trim()) continue;
+    if (accountPartyId(r,kind,matches === 1 ? id : null) !== id) continue;
     const payment = r.type.endsWith('_payment');
-    const debit = customer !== payment;
-    const amount = cents(r.amount);
     rows.push({id:'account:'+r.clientId,date:r.date,reference:r.voucher || r.clientId,
       label:payment ? (customer?'Payment received':'Payment made')+' · '+r.method : r.particular || r.type,
-      debit:debit?amount:0,credit:debit?0:amount, saleEntryId: customer && payment ? r.payload?.saleEntryId : undefined});
+      ...accountAmounts(r,customer), saleEntryId: customer && payment ? r.payload?.saleEntryId : undefined});
   }
   rows.sort((a,b)=>new Date(a.date)-new Date(b.date));
   return {kind,party,company:company.name,currency:company.baseCurrency?.code || 'PKR',opening:0,rows};

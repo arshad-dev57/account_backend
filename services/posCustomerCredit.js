@@ -3,12 +3,12 @@
 // Credit tenders represent the unpaid part even on older receipts where
 // paidAmount included every tender. Store credit is a different wallet.
 
-async function posCustomerCredit(db, companyId) {
+async function posCustomerCredit(db, companyId, customerIds) {
   if (!companyId) throw new Error('Company context required');
   const { saleEntries } = require('../pos/controllers/partyLedger');
   const sales = await db.pOSSale.findMany({
     where: {
-      companyId, customerId: { not: null }, status: { in: ['Completed', 'Returned'] },
+      companyId, customerId: customerIds ? {in:customerIds} : { not: null }, status: { in: ['Completed', 'Returned'] },
       invoiceId: null,
     },
     select: {

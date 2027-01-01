@@ -19,6 +19,7 @@ router.post('/bin/:kind/:id/restore', protect, bin.restore);
 router.delete('/bin/:kind/:id', protect, bin.purge);
 router.delete('/items/:id', protect, bin.moveItem);
 router.patch('/items/:id/status', protect, bin.setItemStatus);
+router.use('/estimates', protect, require('./estimateRoutes'));
 router.get('/purchases', protect, purchases.listPurchases);
 router.post('/purchases', protect, purchases.createPurchase);
 router.get('/purchase-payments', protect, purchases.listPurchasePayments);

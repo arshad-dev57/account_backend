@@ -22,6 +22,27 @@ async function requireActiveShift(userId, companyId) {
   return shift;
 }
 
+function recordSaleTax({items, customerId, companyId, sale}) {
+    setImmediate(() => {
+      const taxCalculationService = require('../../tax/services/taxCalculationService');
+      taxCalculationService.calculateTax({
+        items: (items || []).map((item) => ({
+          productId: item.productId,
+          categoryId: item.categoryId,
+          quantity: Number(item.quantity) || 0,
+          unitPrice: item.unitPrice,
+          pricingModel: item.pricingModel || (String(item.taxType || '').toLowerCase().includes('inclusive') ? 'inclusive' : 'exclusive')
+        })),
+        customer: customerId ? { id: customerId } : null,
+        companyId,
+        transactionType: 'POSSale',
+        transactionId: sale.id
+      }).catch((taxErr) => {
+        console.error('POS tax ledger recording failed:', taxErr.message);
+      });
+    });
+}
+
 // @desc  Complete Sale (checkout)
 // @route POST /api/pos/sales
 const completeSale = async (req, res) => {
@@ -63,24 +84,7 @@ const completeSale = async (req, res) => {
 
     // Record GST ledger after the sale is committed so a slow tax write
     // cannot time out the POS request and trigger a second sale / stock hit.
-    setImmediate(() => {
-      const taxCalculationService = require('../../tax/services/taxCalculationService');
-      taxCalculationService.calculateTax({
-        items: (items || []).map((item) => ({
-          productId: item.productId,
-          categoryId: item.categoryId,
-          quantity: Number(item.quantity) || 0,
-          unitPrice: item.unitPrice,
-          pricingModel: item.pricingModel || (String(item.taxType || '').toLowerCase().includes('inclusive') ? 'inclusive' : 'exclusive')
-        })),
-        customer: customerId ? { id: customerId } : null,
-        companyId,
-        transactionType: 'POSSale',
-        transactionId: sale.id
-      }).catch((taxErr) => {
-        console.error('POS tax ledger recording failed:', taxErr.message);
-      });
-    });
+    recordSaleTax({items, customerId, companyId, sale});
   } catch (err) {
     console.error('POS Sale Error:', err);
     res.status(err.statusCode || 400).json({ success: false, message: err.message });
@@ -1079,3 +1083,5 @@ module.exports = {
   listSales, lookupSale, getSale, listReturns, processReturn, getDailyReport, searchProducts, getProductByBarcode, getAuditLogs,
   convertToInvoice, voidSale, deleteSale, verifyManager, getShiftReport
 };
+
+module.exports.recordSaleTax = recordSaleTax;

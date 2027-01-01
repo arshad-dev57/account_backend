@@ -10,6 +10,7 @@ const {
   roundMoney,
 } = require('../../services/customerReceivableService');
 const { getPartyBalanceMap } = require('../../services/legacyPartyLedgerService');
+const { customerLedgerBalances } = require('../../services/posLedgerBalances');
 
 function normalizeEmail(email) {
   if (!email || typeof email !== 'string') return null;
@@ -119,15 +120,16 @@ const getCustomers = async (req, res) => {
 
     let customers = [];
     let total = 0;
+    const balancesFor = async rows => req.query.balanceSource === 'pos-ledger'
+      ? customerLedgerBalances(prisma,companyId,rows)
+      : (await getPartyBalanceMap(companyId,{customerIds:rows.map(c=>c.id)})).customerBalances;
 
     if (filterMode === 'non_zero' || filterMode === 'receivable' || filterMode === 'payable' || sortBy === 'balance') {
       const candidates = await prisma.customer.findMany({
         where,
         orderBy: [{ [sortField]: sortOrder === 'desc' ? 'desc' : 'asc' }, {id:'asc'}],
       });
-      const { customerBalances } = await getPartyBalanceMap(companyId, {
-        customerIds: candidates.map((c) => c.id),
-      });
+      const customerBalances = await balancesFor(candidates);
       const filtered = candidates
         .map((c) => {
           const bal = customerBalances.get(c.id) || {
@@ -159,9 +161,7 @@ const getCustomers = async (req, res) => {
         prisma.customer.count({ where })
       ]);
       total = cnt;
-      const { customerBalances } = await getPartyBalanceMap(companyId, {
-        customerIds: paged.map((c) => c.id),
-      });
+      const customerBalances = await balancesFor(paged);
       customers = paged.map((c) => {
         const bal = customerBalances.get(c.id) || {
           balance: 0,
@@ -182,6 +182,7 @@ const getCustomers = async (req, res) => {
       data: normalizeCustomers(withReceivable),
       stats,
       pagination: {
+        ...(req.query.balanceSource === 'pos-ledger' && {balanceSource:'pos-ledger'}),
         page: pageNum, limit: limitNum, total,
         pages: Math.ceil(total / limitNum) || 0,
         hasNext: pageNum < Math.ceil(total / limitNum),

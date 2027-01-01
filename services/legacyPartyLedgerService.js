@@ -37,7 +37,20 @@ function balanceLabelFields(balance) {
  * Compute legacy + live combined balances for a list of customerIds and/or supplierIds.
  * Sign convention: positive = Receivable (party owes us), negative = Payable (we owe party).
  */
-async function getPartyBalanceMap(companyId, { customerIds = [], supplierIds = [] } = {}) {
+async function getPartyBalanceMap(companyId, { customerIds = [], supplierIds = [], statementPrecision = false } = {}) {
+  // Statements round individual lines before adding them, not the final database sum.
+  async function aggregate(model, args) {
+    if (!statementPrecision) return model.groupBy(args);
+    const [key] = args.by, fields = Object.keys(args._sum);
+    const rows = await model.findMany({where:args.where, select:{[key]:true,...args._sum}});
+    const sums = new Map();
+    for (const row of rows) {
+      const sum = sums.get(row[key]) || {};
+      for (const f of fields) sum[f] = (sum[f] || 0) + Math.round(Number(row[f] || 0)*100);
+      sums.set(row[key],sum);
+    }
+    return Array.from(sums, ([id,sum])=>({[key]:id,_sum:Object.fromEntries(fields.map(f=>[f,sum[f]/100]))}));
+  }
   const legacyByCustomer = new Map();
   const legacyBySupplier = new Map();
   const bothCustomerToSupplier = new Map();
@@ -53,11 +66,12 @@ async function getPartyBalanceMap(companyId, { customerIds = [], supplierIds = [
         ],
       },
       select: { id: true, customerId: true, supplierId: true, role: true, legacyPartyId: true },
+      ...(statementPrecision && {orderBy:{legacyPartyId:'asc'}}),
     });
 
     if (legacyParties.length) {
       const partyIds = legacyParties.map((p) => p.id);
-      const aggs = await prisma.legacyLedgerEntry.groupBy({
+      const aggs = await aggregate(prisma.legacyLedgerEntry,{
         by: ['partyId'],
         where: { companyId, partyId: { in: partyIds } },
         _sum: { debit: true, credit: true },
@@ -70,6 +84,7 @@ async function getPartyBalanceMap(companyId, { customerIds = [], supplierIds = [
       );
 
       for (const lp of legacyParties) {
+        if (statementPrecision && legacyByCustomer.has(lp.customerId)) continue;
         const bal = sumByParty.get(lp.id) || 0;
         if (lp.customerId) {
           legacyByCustomer.set(lp.customerId, round2((legacyByCustomer.get(lp.customerId) || 0) + bal));
@@ -91,7 +106,7 @@ async function getPartyBalanceMap(companyId, { customerIds = [], supplierIds = [
   const liveByCustomer = new Map();
   if (allCustIds.length) {
     const [invAgg, payAgg, cnAgg] = await Promise.all([
-      prisma.salesInvoice.groupBy({
+      aggregate(prisma.salesInvoice,{
         by: ['customerId'],
         where: {
           companyId,
@@ -102,7 +117,7 @@ async function getPartyBalanceMap(companyId, { customerIds = [], supplierIds = [
         },
         _sum: { grandTotal: true },
       }),
-      prisma.salesPaymentReceived.groupBy({
+      aggregate(prisma.salesPaymentReceived,{
         by: ['customerId'],
         where: {
           companyId,
@@ -113,7 +128,7 @@ async function getPartyBalanceMap(companyId, { customerIds = [], supplierIds = [
         },
         _sum: { amount: true },
       }),
-      prisma.creditNote.groupBy({
+      aggregate(prisma.creditNote,{
         by: ['customerId'],
         where: {
           companyId,
@@ -137,7 +152,7 @@ async function getPartyBalanceMap(companyId, { customerIds = [], supplierIds = [
   const liveBySupplier = new Map();
   if (allSuppIds.length) {
     const [piAgg, billAgg, ppAgg, prAgg, pcnAgg] = await Promise.all([
-      prisma.purchaseInvoice.groupBy({
+      aggregate(prisma.purchaseInvoice,{
         by: ['supplierId'],
         where: {
           companyId,
@@ -148,7 +163,7 @@ async function getPartyBalanceMap(companyId, { customerIds = [], supplierIds = [
         },
         _sum: { grandTotal: true },
       }),
-      prisma.bill.groupBy({
+      aggregate(prisma.bill,{
         by: ['vendorId'],
         where: {
           companyId,
@@ -157,7 +172,7 @@ async function getPartyBalanceMap(companyId, { customerIds = [], supplierIds = [
         },
         _sum: { totalAmount: true },
       }),
-      prisma.purchasePaymentMake.groupBy({
+      aggregate(prisma.purchasePaymentMake,{
         by: ['supplierId'],
         where: {
           companyId,
@@ -168,7 +183,7 @@ async function getPartyBalanceMap(companyId, { customerIds = [], supplierIds = [
         },
         _sum: { amount: true },
       }),
-      prisma.purchaseReturn.groupBy({
+      aggregate(prisma.purchaseReturn,{
         by: ['supplierId'],
         where: {
           companyId,
@@ -179,7 +194,7 @@ async function getPartyBalanceMap(companyId, { customerIds = [], supplierIds = [
         },
         _sum: { grandTotal: true },
       }),
-      prisma.purchaseCreditNote.groupBy({
+      aggregate(prisma.purchaseCreditNote,{
         by: ['supplierId'],
         where: {
           companyId,
@@ -255,6 +270,7 @@ async function buildMergedPartyLedger({
   let legacyParty = null;
   if (customerId || supplierId) {
     legacyParty = await prisma.legacyParty.findFirst({
+      orderBy:{legacyPartyId:'asc'},
       where: {
         companyId,
         OR: [
