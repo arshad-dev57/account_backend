@@ -59,7 +59,8 @@ async function statement(companyId, kind, id) {
     const payment = r.type.endsWith('_payment');
     rows.push({id:'account:'+r.clientId,date:r.date,reference:r.voucher || r.clientId,
       label:payment ? (customer?'Payment received':'Payment made')+' · '+r.method : r.particular || r.type,
-      ...accountAmounts(r,customer), saleEntryId: customer && payment ? r.payload?.saleEntryId : undefined});
+      ...accountAmounts(r,customer), deletePaymentSource:customer && payment ? 'pos' : undefined,
+      saleEntryId: customer && payment ? r.payload?.saleEntryId : undefined});
   }
   rows.sort((a,b)=>new Date(a.date)-new Date(b.date));
   return {kind,party,company:company.name,currency:company.baseCurrency?.code || 'PKR',opening:0,rows};
@@ -124,6 +125,7 @@ async function getLedger(req,res,next) {
         date: r.date,
         label: r.description || r.type,
         type: r.type,
+        deletePaymentSource:kind==='customer' && r.type==='PAYMENT_IN' ? (r.source==='legacy'?'imported':'erp') : undefined,
         reference: r.refNo || r.documentNumber || '',
         debit: cents(r.debit),
         credit: cents(r.credit),

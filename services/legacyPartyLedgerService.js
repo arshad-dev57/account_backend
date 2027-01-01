@@ -73,7 +73,7 @@ async function getPartyBalanceMap(companyId, { customerIds = [], supplierIds = [
       const partyIds = legacyParties.map((p) => p.id);
       const aggs = await aggregate(prisma.legacyLedgerEntry,{
         by: ['partyId'],
-        where: { companyId, partyId: { in: partyIds } },
+        where: { companyId, partyId: { in: partyIds },type:{not:'VOID_PAYMENT_IN'} },
         _sum: { debit: true, credit: true },
       });
       const sumByParty = new Map(
@@ -84,7 +84,7 @@ async function getPartyBalanceMap(companyId, { customerIds = [], supplierIds = [
       );
 
       for (const lp of legacyParties) {
-        if (statementPrecision && legacyByCustomer.has(lp.customerId)) continue;
+        if (statementPrecision && (customerIds.length ? legacyByCustomer.has(lp.customerId) : legacyBySupplier.has(lp.supplierId))) continue;
         const bal = sumByParty.get(lp.id) || 0;
         if (lp.customerId) {
           legacyByCustomer.set(lp.customerId, round2((legacyByCustomer.get(lp.customerId) || 0) + bal));
@@ -289,7 +289,7 @@ async function buildMergedPartyLedger({
   // 1. Legacy ledger entries
   if (legacyParty) {
     const legacyEntries = await prisma.legacyLedgerEntry.findMany({
-      where: { companyId, partyId: legacyParty.id },
+      where: { companyId, partyId: legacyParty.id,type:{not:'VOID_PAYMENT_IN'} },
       orderBy: [{ date: 'asc' }, { legacyTxnId: 'asc' }],
       include: includeLegacyItems
         ? {

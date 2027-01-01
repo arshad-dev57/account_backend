@@ -198,7 +198,7 @@ const deleteHeldSale = async (req, res) => {
 const listSales = async (req, res) => {
   try {
     const companyId = req.user.companyId;
-    const { page = 1, limit = 20, status, shiftId, cashierId, startDate, endDate, locationId } = req.query;
+    const { page = 1, limit = 20, status, shiftId, cashierId, startDate, endDate, locationId, customerId, unpaid } = req.query;
     const skip = (parseInt(page) - 1) * parseInt(limit);
     const {
       normalizeLocationId,
@@ -209,11 +209,21 @@ const listSales = async (req, res) => {
     filter.status = status && status !== 'Binned' ? status : { notIn: ['Cancelled', 'Voided', 'Binned'] };
     if (shiftId)   filter.shiftId  = shiftId;
     if (cashierId) filter.createdBy = cashierId;
+    if (customerId) filter.customerId = String(customerId);
     if (locId) Object.assign(filter, posSaleLocationWhere(locId));
     if (startDate || endDate) {
       filter.createdAt = {};
       if (startDate) filter.createdAt.gte = new Date(startDate);
       if (endDate)   filter.createdAt.lte = new Date(endDate + 'T23:59:59.999Z');
+    }
+
+    // unpaid=1 → only sales with an open due (paidAmount < grandTotal).
+    // Field-level comparison is not portable across Prisma versions, so the
+    // bounded per-customer set is filtered here.
+    if (String(unpaid) === '1' || String(unpaid) === 'true') {
+      const rows = await POSSaleModel.findAll(filter, { take: 500 });
+      const open = rows.filter(s => (Number(s.grandTotal) - Number(s.paidAmount)) > 0.005);
+      return res.json({ success: true, data: open, total: open.length, page: 1, limit: open.length });
     }
 
     const [sales, total] = await Promise.all([
@@ -834,6 +844,7 @@ const convertToInvoice = async (req, res) => {
         items: {
           create: posSale.items.map((item) => ({
             productId: item.productId,
+            notes: item.notes,
             productName: item.productName,
             sku: item.sku || '',
             quantity: item.quantity,

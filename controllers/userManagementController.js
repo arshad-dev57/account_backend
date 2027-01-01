@@ -139,6 +139,36 @@ const AVAILABLE_PERMISSION_MODULES = [
     ]
   },
   {
+    module: 'pos',
+    displayName: 'POS',
+    pages: [
+      { page: 'pos-dashboard', displayName: 'Dashboard' },
+      { page: 'pos-sell', displayName: 'New Sale' },
+      { page: 'pos-sales', displayName: 'Sales' },
+      { page: 'pos-estimates', displayName: 'Quotations / Estimates' },
+      { page: 'pos-sales-orders', displayName: 'Sales Orders' },
+      { page: 'pos-delivery-notes', displayName: 'Delivery Notes' },
+      { page: 'pos-returns', displayName: 'Returns' },
+      { page: 'pos-held', displayName: 'Held' },
+      { page: 'pos-customers', displayName: 'Customers' },
+      { page: 'pos-suppliers', displayName: 'Suppliers' },
+      { page: 'pos-purchases', displayName: 'Purchases' },
+      { page: 'pos-units', displayName: 'Units' },
+      { page: 'pos-categories', displayName: 'Categories' },
+      { page: 'pos-products', displayName: 'Items' },
+      { page: 'pos-inventory', displayName: 'Inventory / Stock In' },
+      { page: 'pos-expiry', displayName: 'Expiry' },
+      { page: 'pos-reports', displayName: 'Reports' },
+      { page: 'pos-admin', displayName: 'POS Admin' },
+      { page: 'pos-accounts', displayName: 'Accounts & Payments' },
+      { page: 'pos-restaurant', displayName: 'Restaurant' },
+      { page: 'pos-deals', displayName: 'Deals' },
+      { page: 'pos-price-list', displayName: 'Prices' },
+      { page: 'pos-settings', displayName: 'Settings' },
+      { page: 'pos-profile', displayName: 'Profile & Company' },
+    ]
+  },
+  {
     module: 'users',
     displayName: 'Users',
     pages: [

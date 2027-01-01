@@ -1,6 +1,7 @@
 // warehouse/controller/supplier_controller.js - MULTI-TENANT VERSION
 
 const prisma = require('../../prisma/client');
+const {supplierLedgerBalances}=require('../../services/posLedgerBalances');
 const { getCompanyBaseCurrency, getCurrencyById } = require('../../utils/multiCurrency');
 const {
   getPartyBalanceMap,
@@ -69,9 +70,9 @@ const getSuppliers = async (req, res) => {
         orderBy: { createdAt: 'desc' },
         include: { currency: true },
       });
-      const { supplierBalances } = await getPartyBalanceMap(companyId, {
+      const supplierBalances = req.query.balanceSource==='pos-ledger' ? await supplierLedgerBalances(prisma,companyId,candidates) : (await getPartyBalanceMap(companyId, {
         supplierIds: candidates.map((s) => s.id),
-      });
+      })).supplierBalances;
       const filtered = candidates
         .map((s) => {
           const bal = supplierBalances.get(s.id) || {
@@ -97,15 +98,15 @@ const getSuppliers = async (req, res) => {
           where: filter,
           skip,
           take: limitNum,
-          orderBy: { createdAt: 'desc' },
+          orderBy: [{ createdAt: 'desc' },{id:'asc'}],
           include: { currency: true },
         }),
         prisma.supplier.count({ where: filter }),
       ]);
       total = cnt;
-      const { supplierBalances } = await getPartyBalanceMap(companyId, {
+      const supplierBalances = req.query.balanceSource==='pos-ledger' ? await supplierLedgerBalances(prisma,companyId,paged) : (await getPartyBalanceMap(companyId, {
         supplierIds: paged.map((s) => s.id),
-      });
+      })).supplierBalances;
       suppliers = paged.map((s) => {
         const bal = supplierBalances.get(s.id) || {
           balance: 0,

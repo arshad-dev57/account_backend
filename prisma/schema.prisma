@@ -14785,6 +14785,7 @@ model POSBinEntry {
 }
 
 model POSEstimate {
+  kind          String   @default("estimate")
   id            String   @id @default(uuid())
   companyId     String
   createdBy     String

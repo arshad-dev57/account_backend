@@ -19,12 +19,21 @@ router.post('/bin/:kind/:id/restore', protect, bin.restore);
 router.delete('/bin/:kind/:id', protect, bin.purge);
 router.delete('/items/:id', protect, bin.moveItem);
 router.patch('/items/:id/status', protect, bin.setItemStatus);
-router.use('/estimates', protect, require('./estimateRoutes'));
+router.get('/items/:id/sale-prices',protect,require('../controllers/recentSalePrices'));
+for (const [path, kind] of Object.entries({
+  estimates: 'estimate', 'sales-orders': 'salesOrder', 'delivery-notes': 'deliveryNote',
+})) {
+  router.use('/' + path, protect, (req, res, next) => {
+    req.documentKind = kind;
+    next();
+  }, require('./estimateRoutes'));
+}
 router.get('/purchases', protect, purchases.listPurchases);
 router.post('/purchases', protect, purchases.createPurchase);
 router.get('/purchase-payments', protect, purchases.listPurchasePayments);
 router.post('/purchase-payments', protect, purchases.payPurchase);
 router.get('/ledger/:kind/:id', protect, require('../controllers/partyLedger').getLedger);
+router.delete('/ledger/customer/:customerId/payments/:source/:id', protect, accountsSyncCtrl.deleteCustomerPayment);
 
 // ─── Company POS settings (type chosen from web POS hub) ─────────────────────
 router.get  ('/settings', protect, settingsCtrl.getSettings);
@@ -112,6 +121,7 @@ router.get('/audit-logs', protect, saleCtrl.getAuditLogs);
 router.put('/item-codes', protect, receiptCtrl.updateItemCodes);
 router.put('/additional-charges', protect, receiptCtrl.updateCharges);
 router.get('/print-settings', protect, receiptCtrl.getPrintSettings);
+router.route('/document-settings').all(protect).get(receiptCtrl.documentPreferences).put(receiptCtrl.documentPreferences);
 router.put('/print-settings', protect, receiptCtrl.updatePrintSettings);
 router.get('/receipt-settings', protect, receiptCtrl.getReceiptSettings);
 router.put('/receipt-settings', protect, receiptCtrl.updateReceiptSettings);

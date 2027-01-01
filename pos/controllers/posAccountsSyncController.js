@@ -9,6 +9,7 @@ const {
 } = require('../../utils/cashAccountHelper');
 const { createBankTransfer } = require('../../services/bankAccountingService');
 const BalanceCalculator = require('../../utils/balanceCalculator');
+const SalesPaymentReceived = require('../../warehouse/models/SalesPaymentReceived');
 
 const REF_PREFIX = 'POS-ACC:';
 const CASH_MOVE_TYPES = new Set([
@@ -380,6 +381,15 @@ async function syncOneRecord(tx, companyId, userId, rec) {
 
   if (type === 'customer_payment') {
     const ar = await findOrCreateAr(tx, companyId, userId);
+    const discount = money(rec.discount);
+    const lines = [
+      { accountId: payAcc.id, debit: amount, credit: 0, description },
+      { accountId: ar.id, debit: 0, credit: amount + discount, description },
+    ];
+    if (discount > 0) {
+      const discAcc = await findOrCreateExpenseAccount(tx, companyId, userId, 'Sales discount');
+      lines.splice(1, 0, { accountId: discAcc.id, debit: discount, credit: 0, description });
+    }
     const entry = await createPostedJe(tx, {
       companyId,
       userId,
@@ -387,11 +397,9 @@ async function syncOneRecord(tx, companyId, userId, rec) {
       date,
       description: description || `Customer payment ${rec.partyName || ''}`.trim(),
       reference,
-      lines: [
-        { accountId: payAcc.id, debit: amount, credit: 0, description },
-        { accountId: ar.id, debit: 0, credit: amount, description },
-      ],
+      lines,
     });
+    await applyPaymentAllocations(tx, companyId, rec, amount + discount, clientId);
     return { clientId, status: 'success', cloudId: entry.id, cloudNumber: entry.entryNumber };
   }
 
@@ -433,6 +441,15 @@ async function syncOneRecord(tx, companyId, userId, rec) {
 
   if (type === 'supplier_payment') {
     const ap = await findOrCreateAp(tx, companyId, userId);
+    const discount = money(rec.discount);
+    const lines = [
+      { accountId: ap.id, debit: amount + discount, credit: 0, description },
+      { accountId: payAcc.id, debit: 0, credit: amount, description },
+    ];
+    if (discount > 0) {
+      const discAcc = await findOrCreateIncomeAccount(tx, companyId, userId, 'Purchase discount');
+      lines.push({ accountId: discAcc.id, debit: 0, credit: discount, description });
+    }
     const entry = await createPostedJe(tx, {
       companyId,
       userId,
@@ -440,10 +457,7 @@ async function syncOneRecord(tx, companyId, userId, rec) {
       date,
       description: description || `Supplier payment ${rec.partyName || ''}`.trim(),
       reference,
-      lines: [
-        { accountId: ap.id, debit: amount, credit: 0, description },
-        { accountId: payAcc.id, debit: 0, credit: amount, description },
-      ],
+      lines,
     });
     return { clientId, status: 'success', cloudId: entry.id, cloudNumber: entry.entryNumber };
   }
@@ -557,6 +571,41 @@ async function syncCashMovementRecord(companyId, userId, rec) {
       };
     });
   }
+}
+
+/**
+ * Links a customer payment to its open invoices: [{saleId, amount}].
+ * Each allocation must stay within the sale's due and their sum within the
+ * payment received; on violation the whole record fails (transactional).
+ */
+async function applyPaymentAllocations(tx, companyId, rec, paymentAmount, clientId) {
+  const allocations = Array.isArray(rec.allocations) ? rec.allocations : [];
+  if (!allocations.length) return;
+  let linked = 0;
+  for (const alloc of allocations) {
+    const saleId = String(alloc?.saleId || '').trim();
+    const amt = money(alloc?.amount);
+    if (!saleId || !(amt > 0)) throw Error('Invalid invoice link.');
+    linked += amt;
+    const sale = await tx.pOSSale.findFirst({ where: { id: saleId, companyId } });
+    if (!sale) throw Error('Linked invoice not found.');
+    const partyId = String(rec.partyId || rec.customerId || '').trim();
+    if (partyId && sale.customerId !== partyId) {
+      throw Error(`${sale.invoiceNumber} does not belong to this customer.`);
+    }
+    const due = Number(sale.grandTotal) - Number(sale.paidAmount);
+    if (amt - due > 0.005) throw Error(`Link exceeds the amount due on ${sale.invoiceNumber}.`);
+    await tx.pOSSale.update({ where: { id: sale.id }, data: { paidAmount: { increment: amt } } });
+    await tx.pOSSalePayment.create({
+      data: {
+        posSaleId: sale.id,
+        paymentMethod: String(rec.paymentMethod || rec.method || 'Cash').slice(0, 40),
+        amount: amt,
+        reference: clientId,
+      },
+    });
+  }
+  if (linked - paymentAmount > 0.005) throw Error('Linked amounts exceed the payment received.');
 }
 
 function ledgerClientId(rec) {
@@ -675,7 +724,8 @@ async function syncAccounts(req, res) {
             });
             if (existing) {
               const existingParty = existing.payload?.partyId || existing.payload?.[kind + 'Id'];
-              if (existing.type !== partyType || existing.amount !== record.amount || existingParty !== partyId) {
+              if (existing.type !== partyType || existing.amount !== record.amount || existingParty !== partyId
+                  || money(existing.payload?.discount) !== money(raw.discount)) {
                 throw new Error('This payment reference has already been used for a different payment');
               }
               return { status: 'skipped', cloudId: existing.journalEntryId };
@@ -854,7 +904,57 @@ async function listSyncedRefs(req, res) {
 }
 
 module.exports = {
+  deleteCustomerPayment,
   syncAccounts,
   getAccountMappings,
   listSyncedRefs,
 };
+
+async function deleteCustomerPayment(req,res) {
+  const {companyId,id:userId,role}=req.user;
+  const {customerId,source,id}=req.params;
+  if (!companyId || !['manager','admin','owner','superadmin','company_admin'].includes(String(role).toLowerCase())) {
+    return res.status(403).json({success:false,message:'Manager or admin access required.'});
+  }
+  try {
+    if (source==='erp') {
+      await SalesPaymentReceived.cancelPayment(id,userId,'Cancelled from customer ledger',
+        {companyId,customerId,isActive:true,isDeleted:false});
+      return res.json({success:true,message:'Payment cancelled.'});
+    }
+    await prisma.$transaction(async tx=>{
+      await tx.$queryRaw`SELECT 1 FROM pg_advisory_xact_lock(hashtext(${companyId}), hashtext(${id}))`;
+      if (source==='imported') {
+        const changed=await tx.legacyLedgerEntry.updateMany({where:{id,companyId,type:'PAYMENT_IN',party:{customerId}},
+          data:{type:'VOID_PAYMENT_IN'}});
+        if (!changed.count) throw Error('Active imported payment not found.');
+      } else if (source==='pos') {
+        const p=await tx.pOSAccountSync.findUnique({where:{companyId_clientId:{companyId,clientId:id}}});
+        if (!p || p.type!=='customer_payment') throw Error('Active customer payment not found.');
+        let owner=p.payload?.partyId || p.payload?.customerId;
+        if (!owner && p.party?.trim()) {
+          const matches=await tx.customer.findMany({where:{companyId,name:{equals:p.party,mode:'insensitive'}},take:2,select:{id:true}});
+          if(matches.length===1) owner=matches[0].id;
+        }
+        if(owner!==customerId) throw Error('Payment does not belong to this customer.');
+        const journal=await tx.journalEntry.findFirst({where:{id:p.journalEntryId || '',companyId,reference:clientRef(id),status:'Posted'},include:{lines:true}});
+        if (!journal?.lines.length) throw Error('Payment journal could not be verified.');
+        await createPostedJe(tx,{companyId,userId,locationId:journal.locationId,reference:`VOID:${id}`,
+          description:`Reversal of customer payment ${p.voucher || id}`,
+          lines:journal.lines.map(l=>({...l,debit:l.credit,credit:l.debit}))});
+        // Keep the reference reserved so a delayed mobile sync cannot repost the receipt.
+        await tx.pOSAccountSync.update({where:{id:p.id},data:{type:'void_customer_payment',amount:0,debit:0,credit:0}});
+        // Unlink invoices settled by this payment.
+        for (const alloc of Array.isArray(p.payload?.allocations) ? p.payload.allocations : []) {
+          const amt = money(alloc?.amount);
+          const saleId = String(alloc?.saleId || '');
+          if (!saleId || !(amt > 0)) continue;
+          await tx.pOSSale.updateMany({where:{id:saleId,companyId},data:{paidAmount:{decrement:amt}}});
+          await tx.pOSSalePayment.deleteMany({where:{posSaleId:saleId,reference:id,amount:amt}});
+        }
+      } else throw Error('Unsupported payment source.');
+      await tx.pOSAuditLog.create({data:{companyId,createdBy:userId,action:'Void payment',details:`${source}:${id} customer:${customerId}`}});
+    });
+    return res.json({success:true,message:'Payment removed from ledger.'});
+  } catch(e) {return res.status(409).json({success:false,message:e.message});}
+}

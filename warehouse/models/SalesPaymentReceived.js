@@ -848,10 +848,11 @@ class SalesPaymentReceivedModel {
     return this.formatPayment(updated);
   }
 
-  static async cancelPayment(id, userId, reason = '') {
+  static async cancelPayment(id, userId, reason = '', scope = {}) {
     return await prisma.$transaction(async (tx) => {
-      const payment = await tx.salesPaymentReceived.findUnique({
-        where: { id },
+      await tx.$queryRaw`SELECT 1 FROM pg_advisory_xact_lock(hashtext('sales-payment-cancel'),hashtext(${id}))`;
+      const payment = await tx.salesPaymentReceived.findFirst({
+        where: { id,...scope },
         include: {
           invoicePayments: {
             include: {

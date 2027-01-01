@@ -1,4 +1,128 @@
 const prisma = require('../../prisma/client');
+const crypto = require('node:crypto');
+const {updateInventorySettings} = require('../../warehouse/services/inventorySettingsService');
+
+const {invoiceSerial,lockSerial} = require('../models/invoiceSerial');
+const serialFields = ['invoicePrefix','invoiceNext','invoicePad'];
+const serialSettings = serial => ({
+  invoicePrefix:serial.prefix, invoiceNext:serial.nextNumber, invoicePad:serial.padLength,
+});
+
+function encryptBackupCredential(companyId, secret) {
+  const keyMaterial = process.env.ENCRYPTION_KEY || process.env.JWT_SECRET;
+  if (!keyMaterial) throw Object.assign(Error('Backup credential storage is not configured.'), {status:503});
+  const key = crypto.scryptSync(keyMaterial, 'pos-drive:' + companyId, 32);
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const encrypted = Buffer.concat([cipher.update(secret, 'utf8'), cipher.final()]);
+  return {version:1, iv:iv.toString('base64'), tag:cipher.getAuthTag().toString('base64'), ciphertext:encrypted.toString('base64')};
+}
+
+const layouts=['classic_sale','sales_tax','procurement','confirmation','grid'];
+const textSetting = value => typeof value === 'string' && value.length <= 500;
+const boolSetting = value => typeof value === 'boolean';
+const integerSetting = max => value => Number.isInteger(value) && value >= 1 && value <= max;
+const {defaultRule, validRule} = require('../models/loyaltyRule');
+const mobileSettings = {
+  loyaltyRule: validRule,
+  oauthClientSecret: value => typeof value === 'string' && value.length > 0 && value.length <= 4096,
+  enableWhatsApp: boolSetting,
+  autoPrintOnSale: boolSetting,
+  enableBarcodeScanner: boolSetting,
+  enablePaymentTerminal: boolSetting,
+  enableAutoSync: boolSetting,
+  loyaltyEnabled: boolSetting,
+  postSalePrintFlow: value => ['token','receipt'].includes(value),
+  saleEntryMode: value => ['mobile','full'].includes(value),
+  invoicePrefix: textSetting, invoiceNext: integerSetting(999999999999), invoicePad: integerSetting(12),
+  reportPaperSize: value => ['A4','A5'].includes(value),
+  paymentReceiptMessage: value => typeof value === 'string' && value.length <= 1000,
+  backupScheduled: value => typeof value === 'boolean',
+  backupTime1: textSetting, backupTime2: textSetting, backupTime3: textSetting, oauthClientId: textSetting,
+  restaurantToken: value => value && typeof value === 'object' && !Array.isArray(value) &&
+    Object.values(value).every(v => ['boolean','number','string'].includes(typeof v)) &&
+    JSON.stringify(value).length < 16000,
+};
+exports.documentPreferences=async(req,res,next)=>{
+  const companyId=req.user?.companyId;
+  if(!companyId) return res.status(400).json({success:false,message:'Select a company.'});
+  const names=['salesPrintLayout','reportFields','estimateLayout','paymentReminder',...Object.keys(mobileSettings).filter(k => k !== 'oauthClientSecret')];
+  const key=name=>({companyId,category:'pos_documents',name});
+  try {
+    if(req.method==='PUT'){
+      if(!canEdit(req.user)) return res.status(403).json({success:false,message:'Manager or administrator required.'});
+      if(req.body?.settings){
+        const entries=Object.entries(req.body.settings);
+        if(!entries.length || entries.some(([k,v])=>!Object.hasOwn(mobileSettings,k) || !mobileSettings[k](v))) {
+          return res.status(400).json({success:false,message:'Invalid POS setting.'});
+        }
+        const data={};
+        await prisma.$transaction(async tx=>{
+          if(entries.some(([name])=>serialFields.includes(name))){
+            await lockSerial(tx,companyId);
+            const current=await invoiceSerial(tx,companyId,req.user.id);
+            const input=req.body.settings;
+            const saved=await invoiceSerial(tx,companyId,req.user.id,'save',{
+              prefix:input.invoicePrefix ?? current.prefix,
+              nextNumber:input.invoiceNext ?? current.nextNumber,
+              padLength:input.invoicePad ?? current.padLength,
+            });
+            Object.assign(data,serialSettings(saved));
+          }
+          for(const [name,value] of entries){
+            if(serialFields.includes(name)) continue;
+            if (name === 'oauthClientSecret') {
+              const credential = key('driveCredential');
+              const record = {metadata:encryptBackupCredential(companyId,value),updatedBy:req.user.id};
+              await tx.setting.upsert({where:{category_name_companyId:credential},create:{...credential,...record,createdBy:req.user.id},update:record});
+              data.hasOauthClientSecret = true;
+              continue;
+            }
+            const record={metadata:{value},updatedBy:req.user.id};
+            const row=await tx.setting.upsert({where:{category_name_companyId:key(name)},create:{...key(name),...record,createdBy:req.user.id},update:record});
+            data[name]=row.metadata.value;
+            if(name==='restaurantToken') data[name+'Revision']=row.updatedAt.toISOString();
+          }
+        });
+        return res.json({success:true,data});
+      }
+      const {field,value}=req.body || {};
+      if (field === 'showLoyalty' && typeof value === 'boolean') {
+        const receiptKey = settingWhere(req.user);
+        const metadata = await prisma.$transaction(async tx => {
+          const where = {category_name_companyId:receiptKey};
+          const current = await tx.setting.findUnique({where});
+          const metadata = {...(current?.metadata ?? {}), showLoyalty:value};
+          await tx.setting.upsert({where, create:{...receiptKey,metadata,createdBy:req.user.id},update:{metadata,updatedBy:req.user.id}});
+          return metadata;
+        }, {isolationLevel:'Serializable'});
+        return res.json({success:true,data:{showLoyalty:value,receiptTemplate:mergeTemplate(metadata)}});
+      }
+      if(field==='allowNegativeStock' && typeof value==='boolean'){
+        const saved=await updateInventorySettings(companyId,{allowNegativeStock:value});
+        return res.json({success:true,data:{[field]:saved.allowNegativeStock}});
+      }
+      const obj=value && typeof value==='object' && !Array.isArray(value);
+      const valid=field==='salesPrintLayout' ? layouts.includes(value) :
+        field==='reportFields' ? obj && Object.entries(value).every(([k,v])=>['contact','transport','description','amountWords'].includes(k) && typeof v==='boolean') :
+        field==='estimateLayout' && obj && ['classic','editorial','letterhead','minimal','ledger','studio'].includes(value.design) && JSON.stringify(value).length<3_000_000 ||
+        field==='paymentReminder' && obj && Object.entries(value).every(([k,v])=>['bankName','accountNo','accountHolder','easypaisa','extraNote'].includes(k) && typeof v==='string' && v.length<=500);
+      if(!valid) return res.status(400).json({success:false,message:'Invalid report setting or logo too large.'});
+      const record={metadata:{value},updatedBy:req.user.id};
+      const saved=await prisma.setting.upsert({where:{category_name_companyId:key(field)},create:{...key(field),...record,createdBy:req.user.id},update:record});
+      return res.json({success:true,data:{[field]:saved.metadata.value}});
+    }
+    const [rows,stock,receipt,serial,credential]=await Promise.all([
+      prisma.setting.findMany({where:{companyId,category:'pos_documents',name:{in:names}},select:{name:true,metadata:true,updatedAt:true}}),
+      prisma.companyInventorySetting.findUnique({where:{companyId},select:{allowNegativeStock:true}}),
+      findSetting(req.user),
+      invoiceSerial(prisma,companyId,req.user.id),
+      prisma.setting.findUnique({where:{category_name_companyId:key('driveCredential')},select:{id:true}}),
+    ]);
+    const revisions = Object.fromEntries(rows.filter(r=>r.name==='restaurantToken').map(r=>[r.name+'Revision',r.updatedAt.toISOString()]));
+    return res.json({success:true,data:{loyaltyRule:defaultRule,hasOauthClientSecret:!!credential,receiptTemplate:mergeTemplate(receipt?.metadata),...revisions,allowNegativeStock:stock?.allowNegativeStock ?? false,...Object.fromEntries(rows.map(r=>[r.name,r.metadata.value])),...serialSettings(serial)}});
+  } catch(e){if(e.statusCode || e.status)return res.status(e.statusCode || e.status).json({success:false,message:e.message});return next(e);}
+};
 
 const CATEGORY = 'pos_receipt';
 const NAME = 'template';

@@ -21,14 +21,16 @@ function amount(n, max = 1e10, precision = 2) {
 const money = n => Math.round(n * 100) / 100;
 const wrap = handler => async (req,res) => {
   try {
+    req.documentKind ??= 'estimate';
     if (!req.user?.companyId || !req.user.id) fail('Select a company first.',403);
     res.json({success:true,data:await handler(req,req.user.companyId)});
   } catch (e) {
     res.status(e.status || e.statusCode || 400).json({success:false,message:e.code ? 'Could not complete the estimate request. Please retry.' : e.message});
   }
 };
-const number = row => 'EST-' + String(row.serial).padStart(6,'0');
-function view(row) { return {id:row.id, number:number(row), createdAt:row.createdAt, document:row.document, invoiceNumber:row.invoiceNumber}; }
+const number = row => ({salesOrder:'SO-', deliveryNote:'DN-'}[row.kind] || 'EST-') + String(row.serial).padStart(6,'0');
+const statusOf=row=>row.saleId ? 'closed' : 'open';
+function view(row) { return {id:row.id, number:number(row), createdAt:row.createdAt, document:row.document, status:statusOf(row),invoiceNumber:row.invoiceNumber,saleId:row.saleId}; }
 router.get('/config',wrap(async (req,companyId) => {
   const [company,profile]=await Promise.all([
     db.company.findUnique({where:{id:companyId},select:{baseCurrency:{select:{code:true}}}}),
@@ -47,21 +49,18 @@ router.get('/catalog', wrap(async (req, companyId) => {
 router.get('/', wrap(async (req,companyId) => {
   const before = Number(req.query.before || 0);
   if (!Number.isSafeInteger(before) || before < 0) fail('Invalid page.');
-  const rows = await db.pOSEstimate.findMany({where:{companyId,...(before ? {serial:{lt:before}} : {})},orderBy:{serial:'desc'},take:31});
+  const status=req.query.status ?? 'all';
+  if(!['all','open','closed'].includes(status)) fail('Choose All, Open or Closed.');
+  const rows = await db.pOSEstimate.findMany({where:{companyId,kind:req.documentKind,...(status==='all'?{}:{saleId:status==='open'?null:{not:null}}),...(before ? {serial:{lt:before}} : {})},orderBy:{serial:'desc'},take:31});
   return {rows:rows.slice(0,30).map(row => ({id:row.id,number:number(row),customer:row.document.customer.name,total:row.document.total,
-    currency:row.document.currency,date:row.document.date,invoiceNumber:row.invoiceNumber})), next:rows.length>30 ? rows[29].serial : null};
+    currency:row.document.currency,date:row.document.date,status:statusOf(row),invoiceNumber:row.invoiceNumber,saleId:row.saleId})), next:rows.length>30 ? rows[29].serial : null};
 }));
 router.get('/:id', wrap(async (req,companyId) => {
-  const row = await db.pOSEstimate.findFirst({where:{companyId,id:req.params.id}});
-  if (!row) fail('Estimate not found.',404);
+  const row = await db.pOSEstimate.findFirst({where:{companyId,kind:req.documentKind,id:req.params.id}});
+  if (!row) fail('Document not found.',404);
   return view(row);
 }));
-router.post('/', wrap(async (req,companyId) => {
-  const b = req.body;
-  if (!/^[a-zA-Z0-9-]{16,64}$/.test(b.requestId || '')) fail('Missing request ID.');
-  const where = {companyId_requestId:{companyId,requestId:b.requestId}};
-  const existing = await db.pOSEstimate.findUnique({where});
-  if (existing) return view(existing);
+async function buildDocument(req, companyId, b) {
   for (const value of [b.date,b.validUntil]) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(value) || new Date(value).toISOString().slice(0,10)!==value) fail('Choose valid dates.');
   }
@@ -85,7 +84,7 @@ router.post('/', wrap(async (req,companyId) => {
     if (!p.name) fail('Enter a name for the custom item.');
     const unit=i.productUnitId ? p.productUnits.find(u=>u.id===i.productUnitId) : p.productUnits.find(u=>u.isDefaultSale);
     if (i.productUnitId && !unit) fail('Selected sale unit is no longer available.');
-    const quantity = amount(i.quantity,1e7,3), unitPrice = amount(i.unitPrice), discountPct=amount(i.discountPct||0,100);
+    const quantity = amount(i.quantity,1e7,3), unitPrice = amount(i.unitPrice), discountPct=amount(i.discountPct||0,100,10);
     if (!quantity) fail('Quantity must be positive.');
     const taxRate = profile?.taxEnabled ? amount(i.taxRate ?? p.taxRate,100,4) : 0;
     const net = quantity * unitPrice * (1-discountPct/100);
@@ -98,37 +97,67 @@ router.post('/', wrap(async (req,companyId) => {
     return {productId:p.id,isCustom:custom,productName:p.name,sku:p.sku,unitName:unit?.unitName||p.salesUnitName||p.stockUnitName,
       productUnitId:unit?.id||null,stockUnitName:p.stockUnitName,conversionFactor:unit?.conversionFactor||p.salesConversionFactor,allowFractionalQty:p.allowFractionalQty,
       notes:String(i.notes??p.description??'').slice(0,1000),
-      quantity,unitPrice,discountPct,taxRate,pricingModel:inclusive?'inclusive':'exclusive',lineTotal:Number((taxable+(inclusive?0:tax)).toFixed(2))};
+      count:amount(i.count ?? 0,1e8,0),quantity,unitPrice,discountPct,taxRate,pricingModel:inclusive?'inclusive':'exclusive',lineTotal:Number((taxable+(inclusive?0:tax)).toFixed(2))};
   });
   subtotal=money(subtotal); taxTotal=money(taxTotal);
   const discountTotal=amount(b.discountTotal||0), shipping=amount(b.shipping||0);
-  const total=money(subtotal-discountTotal+(inclusive?0:taxTotal)+shipping);
+  const packaging=amount(b.packaging ?? 0);
+  const adjustment=b.adjustment ?? 0;
+  amount(Math.abs(adjustment));
+  if(typeof adjustment!=='number') fail('Invalid adjustment.');
+  const total=money(subtotal-discountTotal+(inclusive?0:taxTotal)+shipping+packaging+adjustment);
   if (total<=0 || discountTotal>subtotal || total>1e12) fail('Check the invoice total and discount.');
-  const document={customer,business,currency:business.baseCurrency?.code||'PKR',date:b.date,validUntil:b.validUntil,
+  const document={customer,business,billingName:String(b.billingName??customer.name).trim().slice(0,200)||customer.name,
+    billingNumber:String(b.billingNumber??customer.phone??'').trim().slice(0,60),currency:business.baseCurrency?.code||'PKR',date:b.date,validUntil:b.validUntil,
     reference:String(b.reference||'').slice(0,200),notes:String(b.notes||'').slice(0,4000),terms:String(b.terms||'').slice(0,4000),
-    items,subtotal,discountTotal,shipping,taxTotal,inclusive,total};
-  return view(await db.pOSEstimate.upsert({where,update:{},create:{companyId,createdBy:req.user.id,requestId:b.requestId,document}}));
+    ...(req.documentKind === 'deliveryNote' ? {transport:Object.fromEntries(
+      ['transportName','rider','location'].map(k=>[k,String(b.transport?.[k] || '').trim().slice(0,500)])
+    )} : {}),
+    items,subtotal,discountTotal,shipping,packaging,adjustment,taxTotal,inclusive,total};
+  return document;
+}
+
+router.post('/', wrap(async (req,companyId) => {
+  const b = req.body;
+  if (!/^[a-zA-Z0-9-]{16,64}$/.test(b.requestId || '')) fail('Missing request ID.');
+  const where = {companyId_requestId:{companyId,requestId:b.requestId}};
+  const existing = await db.pOSEstimate.findUnique({where});
+  if (existing && existing.kind !== req.documentKind) fail('Request ID already in use.',409);
+  if (existing) return view(existing);
+  const document = await buildDocument(req, companyId, b);
+  const saved = await db.pOSEstimate.upsert({where,update:{},create:{kind:req.documentKind,companyId,createdBy:req.user.id,requestId:b.requestId,document}});
+  if (saved.kind !== req.documentKind) fail('Request ID already in use.',409);
+  return view(saved);
+}));
+
+router.put('/:id', wrap(async (req,companyId) => {
+  const row = await db.pOSEstimate.findFirst({where:{id:req.params.id,companyId,kind:req.documentKind}});
+  if (!row) fail('Document not found.',404);
+  if (row.saleId) fail('Converted documents cannot be edited.',409);
+  const document = await buildDocument(req, companyId, req.body);
+  return view(await db.pOSEstimate.update({where:{id:row.id},data:{document}}));
 }));
 router.post('/:id/convert', wrap(async (req,companyId) => {
+  if (req.documentKind === 'deliveryNote') fail('Only orders and estimates can be converted.',400);
   const result = await db.$transaction(async tx => {
     await tx.$queryRaw`SELECT id FROM pos_estimates WHERE id = ${req.params.id} AND "companyId" = ${companyId} FOR UPDATE`;
-    const row=await tx.pOSEstimate.findFirst({where:{id:req.params.id,companyId}});
-    if (!row) fail('Estimate not found.',404);
+    const row=await tx.pOSEstimate.findFirst({where:{id:req.params.id,companyId,kind:req.documentKind}});
+    if (!row) fail('Document not found.',404);
     if (row.saleId) return {row};
     const d=row.document, userId=req.user.id;
     const shift=await tx.pOSShift.findFirst({where:{companyId,cashierId:userId,status:'Open'}});
-    if (!shift) fail('Open your POS shift to convert an estimate.');
+    if (!shift) fail('Open your POS shift to create an invoice.');
     if (!await tx.customer.findFirst({where:{id:d.customer.id,companyId,isActive:true,isDeleted:false},select:{id:true}})) fail('Customer is inactive.');
     const method=req.body.paymentMethod;
     if (!['Cash','Card','Credit'].includes(method)) fail('Select the payment method.');
     const payments=[{paymentMethod:method,amount:d.total}];
-    const additionalCharges={shipping:d.shipping};
+    const additionalCharges={shipping:d.shipping,packaging:d.packaging??0,adjustment:d.adjustment??0};
     invoiceAmounts({base:d.subtotal-d.discountTotal+(d.inclusive?0:d.taxTotal),payments,additionalCharges});
     const {sale}=await Sale.completeSale({id:randomUUID(),companyId,createdBy:userId,shiftId:shift.id,terminalId:shift.terminalId,
       customerId:d.customer.id,customerName:d.customer.name,customerEmail:d.customer.email,customerPhone:d.customer.phone,
       items:d.items,payments,additionalCharges,discountTotal:d.discountTotal,taxTotal:d.taxTotal,
       notes:[number(row),d.reference,d.notes,d.terms].filter(Boolean).join('\n'),
-      invoiceDetails:{estimateNumber:number(row),referenceNo:d.reference}},tx);
+      invoiceDetails:{[row.kind==='salesOrder'?'salesOrderNumber':'estimateNumber']:number(row),referenceNo:d.reference,billingName:d.billingName??d.customer.name,billingNumber:d.billingNumber??d.customer.phone}},tx);
     if (sale.grandTotal!==d.total || sale.taxTotal!==d.taxTotal || sale.items.length!==d.items.length) {
       fail('Sale amounts no longer match the estimate. No invoice was posted.',409);
     }

@@ -1,3 +1,4 @@
+const loyalty = require('./loyaltyRule');
 const { packagedSaleUnit, sameSaleUnit, returnSignature } = require('./saleUnits');
 const { invoiceAmounts } = require('./invoiceAmounts');
 
@@ -170,6 +171,7 @@ class POSSaleModel {
         customerEmail: customerId && customerId === old.customerId ? old.customerEmail : null,
         items: items.map(i => ({
           productId: i.productId, productName: i.productName, sku: i.sku,
+          notes: i.description ?? i.notes,
           unitName: i.unitName, stockUnitName: i.stockUnitName, productUnitId: i.productUnitId,
           conversionFactor: i.conversionFactor, allowFractionalQty: i.allowFractionalQty,
           quantity: i.quantity, unitPrice: i.unitPrice, discountPct: i.discountPct, discount: i.discountPct,
@@ -553,24 +555,34 @@ class POSSaleModel {
       }
 
       const invoiceDetails = data.invoiceDetails && typeof data.invoiceDetails === 'object'
-        ? { ...data.invoiceDetails } : null;
+        ? { ...data.invoiceDetails } : {};
+      delete invoiceDetails.earnedPoints;
+      delete invoiceDetails.availablePoints;
+      let loyaltyRule;
       if (customerId) {
-        const loyaltyEarn = Math.max(0, Math.floor(grandTotal)); // 1 point per currency unit
+        loyaltyRule = revision?.customerId
+          ? revision.deviceInfo?.loyaltyRule ?? loyalty.defaultRule
+          : await loyalty.companyRule(tx, companyId);
+        const loyaltyEarn = loyalty.earnedPoints(grandTotal, loyaltyRule);
+        // On edit, award only the delta over points already granted to this
+        // same customer — otherwise every revision would double-count.
+        const sameCustomer = revision != null && revision.customerId === customerId;
+        const prevEffective = sameCustomer
+          ? (revision.deviceInfo?.invoiceDetails?.earnedPoints ?? 0) - (revision.deviceInfo?.loyaltyPointsReturned ?? 0)
+          : 0;
         const customer = await tx.customer.update({
           where: { id: customerId, companyId },
           select: { loyaltyPoints: true, outstandingBalance: true },
           data: {
-            totalOrders: { increment: 1 },
-            totalSpent: { increment: grandTotal },
+            totalOrders: { increment: revision && sameCustomer ? 0 : 1 },
+            totalSpent: { increment: revision && sameCustomer ? grandTotal - (revision.grandTotal ?? 0) : grandTotal },
             lastOrderDate: new Date(),
-            loyaltyPoints: { increment: loyaltyEarn }
+            loyaltyPoints: { increment: loyaltyEarn - prevEffective }
           }
-        }).catch(() => null);
-        if (customer && invoiceDetails) {
-          invoiceDetails.earnedPoints = loyaltyEarn;
-          invoiceDetails.availablePoints = customer.loyaltyPoints;
-          invoiceDetails.previousBalance ??= customer.outstandingBalance;
-        }
+        });
+        invoiceDetails.earnedPoints = loyaltyEarn;
+        invoiceDetails.availablePoints = customer.loyaltyPoints;
+        invoiceDetails.previousBalance ??= customer.outstandingBalance;
       }
       const write = revision ? 'update' : 'create';
       const sale = await tx.pOSSale[write]({
@@ -591,10 +603,11 @@ class POSSaleModel {
           paidAmount,
           changeAmount,
           notes: notes || null,
-          ...(charges && { deviceInfo: {
+          ...( (charges || customerId || revision) && { deviceInfo: {
             ...(revision?.deviceInfo || {}),
-            additionalCharges: charges,
-            ...(invoiceDetails && { invoiceDetails }),
+            ...(charges && { additionalCharges: charges }),
+            loyaltyRule: loyaltyRule ?? null,
+            invoiceDetails,
           } }),
           salesPerson: commission.salesPerson?.name || null,
           salesPersonId: commission.salesPerson?.id || null,
@@ -626,7 +639,7 @@ class POSSaleModel {
               taxRate: item.taxRate || 0,
               taxAmount: item.taxAmount || 0,
               lineTotal: item.lineTotal,
-              notes: item.notes || null
+              notes: item.description ?? item.notes ?? null
             }))
           },
           payments: {
@@ -679,7 +692,7 @@ class POSSaleModel {
           create: processedItems.map(i => ({
             productId: i.productId, productName: i.productName, sku: i.sku || '',
             quantity: i.quantity, unitPrice: i.unitPrice, discount: i.discount || 0,
-            taxRate: i.taxRate || 0, taxAmount: 0, lineTotal: i.lineTotal, notes: i.notes || null
+            taxRate: i.taxRate || 0, taxAmount: 0, lineTotal: i.lineTotal, notes: i.description ?? i.notes ?? null
           }))
         }
       },
@@ -694,10 +707,11 @@ class POSSaleModel {
       const returnNumber = generateReturnNumber();
       const originalSale = await tx.pOSSale.findFirst({
         where: { id: originalSaleId, companyId },
-        include: { items: true }
+        include: { items: true, returns:{include:{items:true}} }
       });
       if (!originalSale) throw new Error('Original POS sale not found');
       if (originalSale.status === 'Binned') throw new Error('Restore the sale from Bin before returning it');
+      if (originalSale.status === 'Cancelled') throw new Error('Cannot return a voided sale');
       if (originalSale.status === 'Returned') throw new Error('Sale is already fully returned');
       const isStoreCredit = String(refundMethod || '').toLowerCase().includes('store credit');
       if (isStoreCredit && !originalSale.customerId) {
@@ -705,6 +719,8 @@ class POSSaleModel {
       }
 
       let subtotal = 0, grandTotal = 0, totalCOGS = 0;
+      const priorReturns = originalSale.returns ?? [];
+      const priorItems = priorReturns.flatMap(r => r.items);
       const returnItemsData = [];
 
       for (const ri of returnItems) {
@@ -721,7 +737,8 @@ class POSSaleModel {
           decimalPlaces: 3,
         });
         if (returnQty <= 0) continue;
-        if (returnQty > toNumber(origItem.quantity) + 1e-9) {
+        const alreadyReturned = [...priorItems,...returnItemsData].filter(i => sameSaleUnit(origItem,i)).reduce((n,i)=>n+i.quantity,0);
+        if (alreadyReturned + returnQty > toNumber(origItem.quantity) + 1e-9) {
           throw new Error(`Return qty exceeds sold qty for product ${origItem.productName}`);
         }
 
@@ -827,11 +844,25 @@ class POSSaleModel {
         include: { items: true }
       });
       const allReturned = originalSale.items.every(origItem => {
-        const returnedQty = returnItemsData.filter(ri => sameSaleUnit(origItem, ri)).reduce((s, ri) => s + ri.quantity, 0);
+        const returnedQty = [...priorItems,...returnItemsData].filter(ri => sameSaleUnit(origItem, ri)).reduce((s, ri) => s + ri.quantity, 0);
         return returnedQty >= origItem.quantity;
       });
-      if (allReturned) {
-        await tx.pOSSale.update({ where: { id: originalSaleId }, data: { status: 'Returned' } });
+      const update = allReturned ? {status:'Returned'} : {};
+      if (originalSale.customerId) {
+        const info = originalSale.deviceInfo ?? {};
+        const rule = info.loyaltyRule ?? loyalty.defaultRule;
+        const awarded = info.invoiceDetails?.earnedPoints ?? loyalty.earnedPoints(originalSale.grandTotal,rule);
+        const refunded = priorReturns.reduce((n,r)=>n+r.refundedAmount,grandTotal);
+        const remaining = allReturned ? 0 : loyalty.earnedPoints(Math.max(0,originalSale.grandTotal-refunded),rule);
+        const revoked = Math.max(0,awarded-remaining);
+        const delta = revoked - (info.loyaltyPointsReturned ?? 0);
+        if (delta > 0) {
+          await tx.customer.update({where:{id:originalSale.customerId,companyId},data:{loyaltyPoints:{decrement:delta}}});
+          update.deviceInfo = {...info,loyaltyPointsReturned:revoked};
+        }
+      }
+      if (Object.keys(update).length) {
+        await tx.pOSSale.update({where:{id:originalSaleId},data:update});
       }
 
       await tx.pOSAuditLog.create({
@@ -983,7 +1014,7 @@ class POSSaleModel {
       });
 
       if (sale.customerId) {
-        const loyaltyRevoke = Math.max(0, Math.floor(sale.grandTotal));
+        const loyaltyRevoke = (sale.deviceInfo?.invoiceDetails?.earnedPoints ?? Math.floor(sale.grandTotal)) - (sale.deviceInfo?.loyaltyPointsReturned ?? 0);
         await tx.customer.update({
           where: { id: sale.customerId },
           data: {
@@ -991,7 +1022,7 @@ class POSSaleModel {
             totalSpent: { decrement: sale.grandTotal },
             loyaltyPoints: { decrement: loyaltyRevoke }
           }
-        }).catch(() => {});
+        });
       }
 
       await tx.pOSAuditLog.create({
